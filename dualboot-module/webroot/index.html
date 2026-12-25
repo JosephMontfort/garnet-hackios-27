@@ -1,0 +1,1704 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>HackiOS Garnet</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #07090d;
+    --surface: #11151d;
+    --surface-2: #171c27;
+    --surface-3: #1e2534;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f3f5f8;
+    --text-2: #a9b3c4;
+    --muted: #6e788a;
+    --accent: #3b82f6;
+    --accent-2: #60a5fa;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+    --radius: 16px;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+  body {
+    margin: 0;
+    padding: 14px 14px calc(36px + var(--kb-inset, 0px));
+    background:
+      radial-gradient(600px 260px at 50% -120px, rgba(59, 130, 246, 0.18), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    line-height: 1.4;
+    font-feature-settings: "tnum" 1;
+  }
+  body.editor-open { overflow: hidden; }
+
+  .app { max-width: 560px; margin: 0 auto; }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 2px 14px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.22rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .brand .sub {
+    margin-top: 2px;
+    font-size: 0.76rem;
+    color: var(--muted);
+  }
+  .topbar-right { display: flex; align-items: center; gap: 8px; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    background: rgba(59, 130, 246, 0.14);
+    color: #93c5fd;
+    border: 1px solid rgba(59, 130, 246, 0.3);
+    white-space: nowrap;
+  }
+  .pill.ok { background: rgba(34, 197, 94, 0.13); color: #86efac; border-color: rgba(34, 197, 94, 0.32); }
+  .pill.warn { background: rgba(245, 158, 11, 0.13); color: #fcd34d; border-color: rgba(245, 158, 11, 0.32); }
+  .pill.err { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+  .pill.neutral { background: var(--surface-2); color: var(--text-2); border-color: var(--border); }
+
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.95rem;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, transform 0.1s;
+  }
+  .icon-btn:active:not(:disabled) { transform: scale(0.95); }
+  .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .icon-btn.spinning { animation: spin 0.7s linear infinite; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 11px;
+  }
+  .card-title {
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .stat {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 11px;
+    min-width: 0;
+  }
+  .stat.full { grid-column: 1 / -1; }
+  .stat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .stat-k { font-size: 0.7rem; color: var(--muted); }
+  .stat-v {
+    margin-top: 3px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+  }
+  .stat-v.mono { font-family: var(--mono); font-size: 0.78rem; font-weight: 500; }
+  .stat-v.ok { color: #86efac; }
+  .stat-v.warn { color: #fcd34d; }
+  .stat-v.err { color: #fca5a5; }
+  .stat-path {
+    margin-top: 4px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+    word-break: break-all;
+  }
+
+  .alert {
+    display: none;
+    margin-top: 8px;
+    padding: 9px 11px;
+    border-radius: 11px;
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    color: #fde68a;
+    font-size: 0.76rem;
+  }
+  .alert.show { display: block; }
+
+  .btn {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    font-size: 0.89rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: transform 0.08s, opacity 0.15s, background 0.15s, border-color 0.15s;
+  }
+  .btn:active:not(:disabled) { transform: scale(0.985); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn.primary {
+    background: linear-gradient(180deg, #3b82f6, #2563eb);
+    color: #fff;
+    box-shadow: 0 6px 20px rgba(37, 99, 235, 0.25);
+  }
+  .btn.sec {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .btn.danger {
+    background: rgba(239, 68, 68, 0.12);
+    border-color: rgba(239, 68, 68, 0.3);
+    color: #fca5a5;
+  }
+  .btn.sm {
+    width: auto;
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 0.73rem;
+  }
+
+  .action-stack { display: flex; flex-direction: column; gap: 8px; }
+  .action-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .divider { height: 1px; background: var(--border); margin: 4px 0; }
+
+  .confirm-bar {
+    display: none;
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    font-size: 0.81rem;
+    color: #fef3c7;
+  }
+  .confirm-bar.show { display: block; }
+  .confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+
+  .seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+  }
+  .seg.three { grid-template-columns: repeat(3, 1fr); }
+  .seg-block { margin-bottom: 10px; }
+  .seg-block.after-grid { margin-top: 10px; margin-bottom: 0; }
+  .seg-sub {
+    margin-top: 4px;
+    font-size: 0.67rem;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+  .seg button {
+    border: 0;
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 0.81rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .seg button.active {
+    background: var(--surface-3);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  .setting-label { font-size: 0.85rem; font-weight: 500; }
+  .setting-sub { font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+
+  .switch {
+    position: relative;
+    width: 44px;
+    height: 26px;
+    flex: 0 0 auto;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: var(--surface-3);
+    border: 1px solid var(--border-strong);
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 20px;
+    height: 20px;
+    left: 2px;
+    top: 2px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 0.2s;
+  }
+  .switch input:checked + .slider {
+    background: var(--accent);
+    border-color: transparent;
+  }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+
+  select, .text-in {
+    background: #0b0e14;
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 0.8rem;
+    outline: none;
+  }
+  .text-in {
+    flex: 1;
+    font-family: var(--mono);
+  }
+  .text-in:focus, select:focus { border-color: var(--accent); }
+
+  .meter {
+    width: 100%;
+    height: 5px;
+    background: #0b0e14;
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 11px;
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--ok);
+    transition: width 0.2s ease, background 0.2s ease;
+  }
+
+  .arg-group { margin-bottom: 10px; }
+  .arg-group:last-of-type { margin-bottom: 0; }
+  .arg-label {
+    font-size: 0.67rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    transition: all 0.12s;
+  }
+  .chip.on {
+    background: rgba(59, 130, 246, 0.15);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #bfdbfe;
+  }
+  .chip.on.gpu {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #bbf7d0;
+  }
+  .chip .dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.45;
+  }
+  .chip.on .dot { opacity: 1; }
+  .chip .rm { margin-left: 2px; opacity: 0.75; padding: 0 2px; }
+
+  .add-row { display: flex; gap: 6px; margin-top: 10px; }
+  .preview-edit {
+    width: 100%;
+    min-height: 104px;
+    max-height: 260px;
+    resize: vertical;
+    margin-top: 8px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: #080a0f;
+    border: 1px solid var(--border-strong);
+    font-family: var(--mono);
+    font-size: 0.71rem;
+    color: var(--text);
+    line-height: 1.48;
+    outline: none;
+    word-break: break-word;
+    scroll-margin-bottom: 180px;
+  }
+  .preview-edit:focus { border-color: var(--accent); }
+  .preview-edit.over { border-color: var(--danger); }
+  .editor-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 5, 9, 0.82);
+    backdrop-filter: blur(4px);
+    z-index: 50;
+  }
+  body.editor-open .editor-backdrop { display: block; }
+  .editor-done-btn { display: none; }
+  body.editor-open .editor-done-btn { display: inline-flex; }
+  body.editor-open .editor-box {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    top: calc(var(--vv-top, 0px) + 10px);
+    max-width: 560px;
+    margin: 0 auto;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    z-index: 60;
+  }
+  body.editor-open .editor-box .preview-edit {
+    min-height: 140px;
+    max-height: clamp(140px, calc(var(--vv-h, 600px) - 150px), 340px);
+    resize: none;
+  }
+  .loader-note {
+    margin-top: 6px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--muted);
+    line-height: 1.4;
+    word-break: break-word;
+  }
+  .hw-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .hw-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 11px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .hw-item.on {
+    border-color: rgba(59, 130, 246, 0.35);
+    background: rgba(59, 130, 246, 0.08);
+  }
+  .hw-item.on.gpu {
+    border-color: rgba(34, 197, 94, 0.35);
+    background: rgba(34, 197, 94, 0.07);
+  }
+  .hw-text { min-width: 0; }
+  .hw-name { font-size: 0.79rem; font-weight: 600; color: var(--text); }
+  .hw-desc { font-size: 0.66rem; color: var(--muted); margin-top: 1px; }
+  .switch.sm { width: 38px; height: 22px; }
+  .switch.sm .slider::before { width: 16px; height: 16px; left: 2px; top: 2px; }
+  .switch.sm input:checked + .slider::before { transform: translateX(16px); }
+  .device-warn {
+    display: none;
+    margin-bottom: 12px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+    font-size: 0.78rem;
+    font-weight: 500;
+  }
+  .device-warn.show { display: block; }
+  .stale-warn {
+    display: none;
+    margin-bottom: 12px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.48);
+    color: #fde68a;
+    font-size: 0.78rem;
+    font-weight: 500;
+  }
+  .stale-warn.show { display: block; }
+  .meta-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 6px;
+    font-size: 0.7rem;
+    color: var(--muted);
+  }
+
+  .task-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .task-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .task-cmd {
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .spinner {
+    width: 13px;
+    height: 13px;
+    border: 2px solid rgba(59, 130, 246, 0.22);
+    border-top-color: var(--accent-2);
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+    display: none;
+    flex: 0 0 auto;
+  }
+  .spinner.active { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .progress {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: #080a0f;
+    overflow: hidden;
+    margin-bottom: 9px;
+  }
+  .progress-bar {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    transition: width 0.25s ease;
+  }
+  .progress-bar.indet {
+    width: 36%;
+    animation: indet 1.2s ease-in-out infinite;
+  }
+  @keyframes indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(290%); }
+  }
+
+  pre {
+    margin: 0;
+    padding: 10px 11px;
+    min-height: 82px;
+    max-height: 240px;
+    overflow: auto;
+    border-radius: 11px;
+    background: #080a0f;
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: #dbe4f0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .note { margin-top: 8px; font-size: 0.72rem; color: var(--muted); }
+  .note.warn { color: #fcd34d; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <h1>HackiOS Garnet</h1>
+      <div class="sub" id="device-subtitle">Detecting device... &bull; iOS 27 Dual-Boot Manager</div>
+    </div>
+    <div class="topbar-right">
+      <button class="icon-btn" id="btn-refresh" title="Refresh status" aria-label="Refresh status" onclick="manualRefresh()">&#x21bb;</button>
+    </div>
+  </header>
+
+  <div class="device-warn" id="device-warn-banner" role="alert"></div>
+  <div class="stale-warn" id="stale-warn-banner" role="alert"></div>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Status &amp; Sources</span>
+      <span class="pill neutral" id="bcb-pill">BCB ?</span>
+    </div>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-k">Recovery</div>
+        <div class="stat-v" id="s-rec-mode">...</div>
+        <div class="stat-path" id="s-rec-part"></div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Stock Backup</div>
+        <div class="stat-v" id="s-bak">...</div>
+      </div>
+      <div class="stat full">
+        <div class="stat-top">
+          <span class="stat-k">Dual-Boot Image</span>
+          <span class="pill neutral" id="img-src-pill">...</span>
+        </div>
+        <div class="stat-v" id="s-img">...</div>
+        <div class="stat-path" id="s-img-path"></div>
+      </div>
+      <div class="stat full">
+        <div class="stat-top">
+          <span class="stat-k">System Image</span>
+          <span class="pill neutral" id="sys-src-pill">...</span>
+        </div>
+        <div class="stat-v" id="s-sys">...</div>
+        <div class="stat-path" id="s-sys-path"></div>
+      </div>
+      <div class="stat full">
+        <div class="stat-k">DSU Allocation</div>
+        <div class="stat-v mono" id="s-dsu">...</div>
+      </div>
+    </div>
+    <div class="alert" id="legacy-bootb-box">
+      Legacy HackiOS detected on <b>boot_b</b>. Restore it after confirming recovery dual-boot works.
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Actions</span>
+    </div>
+    <div class="action-stack">
+      <div class="action-row">
+        <button class="btn sec" data-act="install-dsu" onclick="startTask('install-dsu')">Install / Update System</button>
+        <button class="btn sec" data-act="flash-recovery" id="btn-flash-rec" onclick="askConfirm('flash-recovery', 'Flash the selected dual-boot image to your active recovery partition? Your stock backup stays untouched.')">Flash iOS 27</button>
+      </div>
+      <div class="action-row">
+        <button class="btn sec" data-act="backup-recovery" id="btn-backup-rec" onclick="startTask('backup-recovery')">Backup Recovery</button>
+        <button class="btn sec" data-act="save-log" onclick="startTask('save-log')">Save Boot Log</button>
+      </div>
+      <div class="divider"></div>
+      <div class="action-row">
+        <button class="btn danger" data-act="restore-recovery" id="btn-restore-rec" style="display:none;" onclick="askConfirm('restore-recovery', 'Restore stock recovery from your verified backup?')">Restore Recovery</button>
+        <button class="btn danger" data-act="wipe-dsu" onclick="askConfirm('wipe-dsu', 'Erase DSU system and iOS userdata from /data?')">Wipe DSU</button>
+      </div>
+      <button class="btn sec" data-act="restore-boot-b" id="btn-restore-bootb" style="display:none;" onclick="askConfirm('restore-boot-b', 'Restore legacy boot_b from backup?')">Restore Legacy boot_b</button>
+      <button class="btn primary" style="min-height:48px;margin-top:4px;" data-act="boot-ios" id="btn-boot-ios" onclick="askConfirm('boot-ios', 'Reboot into Recovery to launch HackiOS iOS 27?')">Boot iOS 27</button>
+    </div>
+    <div class="confirm-bar" id="confirm-bar">
+      <div id="confirm-msg"></div>
+      <div class="confirm-actions">
+        <button class="btn primary" id="confirm-yes">Confirm</button>
+        <button class="btn sec" onclick="hideConfirm()">Cancel</button>
+      </div>
+    </div>
+    <div class="note">Back up stock recovery once before flashing. Updating <b>system.apfs</b> with the same userdata size keeps iOS data.</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Task Output</span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn sec sm" onclick="copyLog()">Copy</button>
+        <button class="btn sec sm" onclick="clearLog()">Clear</button>
+      </div>
+    </div>
+    <div class="task-top">
+      <div class="task-left">
+        <span class="spinner" id="spinner"></span>
+        <span class="pill neutral" id="task-badge">Idle</span>
+        <span class="task-cmd" id="task-name"></span>
+      </div>
+      <span class="sub" id="task-timer" style="font-family:var(--mono);font-size:0.74rem;">00:00</span>
+    </div>
+    <div class="progress"><div class="progress-bar" id="pbar"></div></div>
+    <pre id="log">Ready.</pre>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Runtime Options</span>
+      <span class="pill neutral" id="persist-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label">Keep iOS data across reboots</div>
+        <div class="setting-sub">Stores /private/var and shader cache inside DSU userdata</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="persist-on" onchange="savePersist()">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row" style="margin-top:8px;">
+      <span class="setting-label" style="font-size:0.8rem;color:var(--text-2);">DSU Userdata Size</span>
+      <select id="persist-gb" onchange="savePersist()">
+        <option value="1">1 GB</option>
+        <option value="2">2 GB</option>
+        <option value="4" selected>4 GB</option>
+        <option value="8">8 GB</option>
+        <option value="16">16 GB</option>
+      </select>
+    </div>
+    <div class="note warn" id="persist-note" style="display:none;"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Hardware</span>
+      <span class="pill ok" id="cmd-len-pill">0 / 2800</span>
+    </div>
+    <div class="seg-block">
+      <div class="arg-label">Display Refresh Rate</div>
+      <div class="seg three" role="group" aria-label="Display Refresh Rate">
+        <button type="button" id="hz-60" onclick="setDisplayHz('60')">60 Hz</button>
+        <button type="button" id="hz-90" onclick="setDisplayHz('90')">90 Hz</button>
+        <button type="button" id="hz-120" onclick="setDisplayHz('120')">120 Hz</button>
+      </div>
+    </div>
+    <div class="hw-grid" id="hw-grid"></div>
+    <div class="seg-block after-grid">
+      <div class="arg-label">Haptics</div>
+      <div class="seg" role="group" aria-label="Haptics Mode">
+        <button type="button" id="hap-normal" onclick="setHapticMode('normal')">Normal</button>
+        <button type="button" id="hap-fifo" onclick="setHapticMode('fifo')">FIFO (Experimental)</button>
+      </div>
+      <div class="seg-sub">Normal uses Pattern 1 fallback (<code>haptic=5 haptic_fifo=0</code>). FIFO streams waveforms in sync with audio (<code>haptic=5 haptic_fifo=1</code>).</div>
+    </div>
+    <div class="note" style="margin-top:9px;">Always enabled: GPU &amp; Metal (Arcturus), Modem, Camera, Touchscreen (GENI), Battery &amp; Keys, Backlight.</div>
+    <div class="divider" style="margin:12px 0;"></div>
+    <div class="editor-backdrop" id="editor-backdrop" onclick="closeEditorSheet()"></div>
+    <div class="editor-box" id="editor-box">
+      <div class="card-head" style="margin-bottom:6px;">
+        <span class="card-title">Command Line (Editable)</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button class="btn sec sm" id="btn-save-cmd" onmousedown="event.preventDefault()" onclick="saveCmdlineManual()">Save</button>
+          <button class="btn sec sm" onmousedown="event.preventDefault()" onclick="resetCmdline()">Reset</button>
+          <button class="btn primary sm editor-done-btn" onmousedown="event.preventDefault()" onclick="closeEditorSheet()">Done</button>
+        </div>
+      </div>
+      <div class="meter"><div class="meter-fill" id="cmd-meter"></div></div>
+      <textarea class="preview-edit" id="cmdline-editor" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Editable boot arguments" oninput="onEditorInput()" onfocus="openEditorSheet()" onblur="onEditorBlur()"></textarea>
+      <div class="meta-line">
+        <span id="cmd-save-status">Synced</span>
+        <span>Full boot-args &bull; Applied on Flash iOS 27</span>
+      </div>
+      <div class="loader-note">loader.efi prepends runtime args at boot: debug=0x8 [serial=3] hv_wdt_pet=1 ufs_shared_pa=0x... battery_shared_pa=0x...</div>
+    </div>
+  </section>
+</div>
+
+<script>
+const BIN_PRIMARY = "/data/adb/modules/hakios_garnet_dualboot/system/bin/hakios-dualboot";
+const BIN_FALLBACK = "/system/bin/hakios-dualboot";
+let BIN = BIN_PRIMARY;
+let binResolved = false;
+
+async function resolveBin() {
+  if (binResolved) return BIN;
+  const r = await execShell(
+    "if [ -x '" + BIN_PRIMARY + "' ]; then echo '" + BIN_PRIMARY + "'; " +
+    "elif [ -x '" + BIN_FALLBACK + "' ]; then echo '" + BIN_FALLBACK + "'; " +
+    "elif [ -f '" + BIN_PRIMARY + "' ]; then echo 'sh " + BIN_PRIMARY + "'; fi"
+  );
+  const picked = (r.stdout || "").trim();
+  if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === "sh " + BIN_PRIMARY) {
+    BIN = picked;
+    binResolved = true;
+  }
+  return BIN;
+}
+
+async function runBin(args) {
+  return execShell((await resolveBin()) + " " + args);
+}
+const MAX_USER_CMDLINE = 2800;
+const WARN_USER_CMDLINE = 2400;
+
+let pollTimer = null;
+let secTimer = null;
+let startedAt = 0;
+let pendingCmd = null;
+let saveTimer = null;
+let currentPersist = false;
+let lastStatus = {};
+let statusLoaded = false;
+
+const DEFAULT_USER_CMDLINE = "bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2";
+
+const HW_TOGGLES = [
+  { id: "thermal", label: "Thermal", desc: "TSENS 75/83 C governor",
+    masterKey: "thermal",
+    on: { thermal: "2", th_clear: "750", th_trip: "830" },
+    off: { thermal: "0" } },
+  { id: "audio", label: "Audio", desc: "ADSP, Speaker & Mic",
+    masterKey: "sound",
+    isOn: (m) => (m.adsp && m.adsp !== "0") || (m.sound && m.sound !== "0") || (m.mic && m.mic !== "0"),
+    on: { adsp: "1", sound: "4", speaker_probe: "2", sound_below: "0", mic: "4", mic_din1: "0", mic_adc_gain: "0", mic_hpf: "2", mic_vol: "72" },
+    off: { adsp: "0", sound: "0", mic: "0" } },
+  { id: "wifi", label: "Wi-Fi", desc: "WCN3990 WLAN",
+    masterKey: "wifi",
+    on: { wifi: "1" },
+    off: { wifi: "0" } },
+  { id: "bt", label: "Bluetooth", desc: "WCN3990 UART",
+    masterKey: "bt",
+    on: { bt: "2" },
+    off: { bt: "0" } }
+];
+
+let baseCmdline = DEFAULT_USER_CMDLINE;
+let manualDirty = false;
+
+function dedupCmdlineTokens(tokens) {
+  const seen = new Set();
+  const keep = [];
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const t = tokens[i];
+    const eq = t.indexOf("=");
+    const k = eq > 0 ? t.slice(0, eq) : t;
+    if (!seen.has(k)) {
+      seen.add(k);
+      keep.push(t);
+    }
+  }
+  keep.reverse();
+  return keep;
+}
+
+function normalizeCmdline(str) {
+  return dedupCmdlineTokens(tokenizeCmdline(str)).join(" ");
+}
+
+function stripPersist(str) {
+  return tokenizeCmdline(str).filter((tok) => {
+    const eq = tok.indexOf("=");
+    const k = eq > 0 ? tok.slice(0, eq) : tok;
+    return k !== "ufs_write" && k !== "var_store" && k !== "metal_arcturus";
+  }).join(" ");
+}
+
+function computeEffectiveCmdline(str) {
+  let out = stripPersist(str);
+  if (currentPersist) out = out + (out ? " " : "") + "ufs_write=1 var_store=1";
+  out = out + (out ? " " : "") + "metal_arcturus=1";
+  return normalizeCmdline(out);
+}
+
+function tokenizeCmdline(str) {
+  return (str || "").trim().split(/\s+/).filter(Boolean);
+}
+
+function tokensToMap(tokens) {
+  const m = {};
+  for (const t of tokens) {
+    const eq = t.indexOf("=");
+    if (eq > 0) m[t.slice(0, eq)] = t.slice(eq + 1);
+    else m[t] = true;
+  }
+  return m;
+}
+
+function setKeysInCmdline(str, kv) {
+  const tokens = dedupCmdlineTokens(tokenizeCmdline(str));
+  const out = [];
+  const handled = new Set();
+  for (const t of tokens) {
+    const eq = t.indexOf("=");
+    const k = eq > 0 ? t.slice(0, eq) : t;
+    if (Object.prototype.hasOwnProperty.call(kv, k)) {
+      if (!handled.has(k)) {
+        out.push(k + "=" + kv[k]);
+        handled.add(k);
+      }
+    } else {
+      out.push(t);
+    }
+  }
+  for (const k of Object.keys(kv)) {
+    if (!handled.has(k)) out.push(k + "=" + kv[k]);
+  }
+  return out.join(" ");
+}
+
+function removeKeysNotIn(str, keepKeys, replaceMap) {
+  const tokens = dedupCmdlineTokens(tokenizeCmdline(str));
+  const out = [];
+  const handled = new Set();
+  for (const t of tokens) {
+    const eq = t.indexOf("=");
+    const k = eq > 0 ? t.slice(0, eq) : t;
+    if (Object.prototype.hasOwnProperty.call(replaceMap, k)) {
+      if (!handled.has(k)) {
+        out.push(k + "=" + replaceMap[k]);
+        handled.add(k);
+      }
+    } else if (keepKeys.has(k)) {
+      continue;
+    } else {
+      out.push(t);
+    }
+  }
+  for (const k of Object.keys(replaceMap)) {
+    if (!handled.has(k)) out.push(k + "=" + replaceMap[k]);
+  }
+  return out.join(" ");
+}
+
+function isToggleOn(t, map) {
+  if (typeof t.isOn === "function") return !!t.isOn(map);
+  const v = map[t.masterKey];
+  return v !== undefined && v !== false && v !== "0";
+}
+
+function renderSegControls(map) {
+  const hz = map.fb_hz || "60";
+  ["60", "90", "120"].forEach((v) => {
+    const el = document.getElementById("hz-" + v);
+    if (el) el.classList.toggle("active", hz === v);
+  });
+  const hapOn = map.haptic !== undefined && map.haptic !== false && map.haptic !== "0";
+  const fifoOn = map.haptic_fifo === "1";
+  const bn = document.getElementById("hap-normal");
+  const bf = document.getElementById("hap-fifo");
+  if (bn) bn.classList.toggle("active", hapOn && !fifoOn);
+  if (bf) bf.classList.toggle("active", hapOn && fifoOn);
+}
+
+let hwCardsBuilt = false;
+const hwCardEls = {};
+
+function setText(el, txt) {
+  if (el && el.textContent !== txt) el.textContent = txt;
+}
+
+function renderHwToggles() {
+  const grid = document.getElementById("hw-grid");
+  if (!grid) return;
+  const ed = document.getElementById("cmdline-editor");
+  const src = ed ? ed.value : computeEffectiveCmdline(baseCmdline);
+  const map = tokensToMap(tokenizeCmdline(src));
+  renderSegControls(map);
+  if (!hwCardsBuilt) {
+    grid.innerHTML = "";
+    for (const t of HW_TOGGLES) {
+      const card = document.createElement("div");
+      card.className = "hw-item" + (t.cls ? " " + t.cls : "");
+      const text = document.createElement("div");
+      text.className = "hw-text";
+      const nm = document.createElement("div");
+      nm.className = "hw-name";
+      nm.textContent = t.label;
+      const ds = document.createElement("div");
+      ds.className = "hw-desc";
+      ds.textContent = t.desc;
+      text.append(nm, ds);
+
+      const lbl = document.createElement("label");
+      lbl.className = "switch sm";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.setAttribute("aria-label", t.label);
+      cb.onchange = () => toggleHw(t, cb.checked);
+      const sl = document.createElement("span");
+      sl.className = "slider";
+      lbl.append(cb, sl);
+
+      card.append(text, lbl);
+      grid.appendChild(card);
+      hwCardEls[t.id] = { card, cb };
+    }
+    hwCardsBuilt = true;
+  }
+  for (const t of HW_TOGGLES) {
+    const on = isToggleOn(t, map);
+    const refs = hwCardEls[t.id];
+    if (refs) {
+      refs.card.classList.toggle("on", on);
+      if (refs.cb.checked !== on) refs.cb.checked = on;
+    }
+  }
+  updateCmdMeter();
+  updateBootGuard();
+}
+
+function applyBaseUpdate(newBase) {
+  baseCmdline = normalizeCmdline(stripPersist(newBase));
+  const eff = computeEffectiveCmdline(baseCmdline);
+  const ed = document.getElementById("cmdline-editor");
+  if (ed) ed.value = eff;
+  manualDirty = false;
+  renderHwToggles();
+  scheduleSaveCmdline(baseCmdline);
+}
+
+function setDisplayHz(hz) {
+  const ed = document.getElementById("cmdline-editor");
+  const current = stripPersist(ed ? ed.value : baseCmdline);
+  applyBaseUpdate(setKeysInCmdline(current, { fb_hz: String(hz), fb_splash_zc: "1", fb_icon_crc: "0" }));
+}
+
+function setHapticMode(mode) {
+  const ed = document.getElementById("cmdline-editor");
+  const current = stripPersist(ed ? ed.value : baseCmdline);
+  const fifo = mode === "fifo" ? "1" : "0";
+  applyBaseUpdate(setKeysInCmdline(current, { haptic: "5", haptic_fifo: fifo }));
+}
+
+function toggleHw(t, enable) {
+  const ed = document.getElementById("cmdline-editor");
+  const current = stripPersist(ed ? ed.value : baseCmdline);
+  let next;
+  if (enable) {
+    next = setKeysInCmdline(current, t.on);
+  } else {
+    const owned = new Set(Object.keys(t.on));
+    next = removeKeysNotIn(current, owned, t.off);
+  }
+  applyBaseUpdate(next);
+}
+
+function updateCmdMeter() {
+  const ed = document.getElementById("cmdline-editor");
+  const val = normalizeCmdline(ed ? ed.value : computeEffectiveCmdline(baseCmdline));
+  const len = val.length;
+  const pill = document.getElementById("cmd-len-pill");
+  pill.textContent = len + " / " + MAX_USER_CMDLINE;
+  pill.className = "pill " + (len > MAX_USER_CMDLINE ? "err" : (len > WARN_USER_CMDLINE ? "warn" : "ok"));
+  const meter = document.getElementById("cmd-meter");
+  meter.style.width = Math.min(100, (len / MAX_USER_CMDLINE) * 100).toFixed(1) + "%";
+  meter.style.background = len > MAX_USER_CMDLINE ? "var(--danger)" : (len > WARN_USER_CMDLINE ? "var(--warn)" : "var(--ok)");
+  if (ed) ed.classList.toggle("over", len > MAX_USER_CMDLINE);
+}
+
+function onEditorInput() {
+  const ed = document.getElementById("cmdline-editor");
+  const val = ed ? ed.value : "";
+  baseCmdline = normalizeCmdline(stripPersist(val));
+  manualDirty = true;
+  renderHwToggles();
+  const st = document.getElementById("cmd-save-status");
+  if (normalizeCmdline(val).length > MAX_USER_CMDLINE) {
+    st.textContent = "Exceeds " + MAX_USER_CMDLINE + " char limit";
+  } else {
+    st.textContent = "Edited (unsaved)";
+  }
+}
+
+function syncViewportVars() {
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  if (vv) {
+    const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    root.style.setProperty("--kb-inset", kb + "px");
+    root.style.setProperty("--vv-top", Math.round(vv.offsetTop) + "px");
+    root.style.setProperty("--vv-h", Math.round(vv.height) + "px");
+  } else {
+    root.style.setProperty("--kb-inset", "0px");
+    root.style.setProperty("--vv-top", "0px");
+    root.style.setProperty("--vv-h", window.innerHeight + "px");
+  }
+}
+
+function openEditorSheet() {
+  syncViewportVars();
+  document.body.classList.add("editor-open");
+  setTimeout(() => {
+    syncViewportVars();
+    const ed = document.getElementById("cmdline-editor");
+    if (ed) ed.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, 120);
+}
+
+function closeEditorSheet() {
+  document.body.classList.remove("editor-open");
+  const ed = document.getElementById("cmdline-editor");
+  if (ed && document.activeElement === ed) ed.blur();
+  syncViewportVars();
+}
+
+function onEditorBlur() {
+  // Keep sheet open only if user is still focusing inside; otherwise collapse cleanly after click settles.
+  setTimeout(() => {
+    const ed = document.getElementById("cmdline-editor");
+    if (document.activeElement !== ed) {
+      document.body.classList.remove("editor-open");
+      if (ed && !manualDirty) {
+        ed.value = computeEffectiveCmdline(baseCmdline);
+        updateCmdMeter();
+      }
+      syncViewportVars();
+    }
+  }, 120);
+}
+
+function scheduleSaveCmdline(base) {
+  const clean = normalizeCmdline(stripPersist(base));
+  const eff = computeEffectiveCmdline(clean);
+  const st = document.getElementById("cmd-save-status");
+  if (eff.length > MAX_USER_CMDLINE || clean.length > MAX_USER_CMDLINE) {
+    st.textContent = "Exceeds " + MAX_USER_CMDLINE + " char limit";
+    return;
+  }
+  st.textContent = "Saving...";
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => persistCmdline(clean), 250);
+}
+
+async function persistCmdline(raw) {
+  const clean = normalizeCmdline(stripPersist(raw));
+  const eff = computeEffectiveCmdline(clean);
+  const st = document.getElementById("cmd-save-status");
+  if (eff.length > MAX_USER_CMDLINE || clean.length > MAX_USER_CMDLINE) {
+    st.textContent = "Exceeds " + MAX_USER_CMDLINE + " char limit";
+    return false;
+  }
+  const safe = clean.replace(/'/g, "'\\''");
+  const r = await runBin("set-cmdline '" + safe + "'");
+  if (r.errno === 0) {
+    manualDirty = false;
+    baseCmdline = clean;
+    const ed = document.getElementById("cmdline-editor");
+    if (ed) ed.value = computeEffectiveCmdline(clean);
+    renderHwToggles();
+    st.textContent = "Saved";
+    return true;
+  } else {
+    st.textContent = (r.stderr || r.stdout).trim() || "Save failed";
+    return false;
+  }
+}
+
+async function saveCmdlineManual() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  const ed = document.getElementById("cmdline-editor");
+  const raw = ed ? ed.value : baseCmdline;
+  document.getElementById("cmd-save-status").textContent = "Saving...";
+  await persistCmdline(raw);
+}
+
+function execShell(cmd) {
+  return new Promise((resolve) => {
+    if (typeof ksu !== "undefined" && ksu.exec) {
+      const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
+      window[cb] = (errno, stdout, stderr) => {
+        delete window[cb];
+        resolve({ errno, stdout: stdout || "", stderr: stderr || "" });
+      };
+      ksu.exec(cmd, "{}", cb);
+    } else {
+      resolve({ errno: 1, stdout: "", stderr: "KernelSU bridge unavailable." });
+    }
+  });
+}
+
+function fmtBytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return n || "Missing";
+  if (num >= 1073741824) return (num / 1073741824).toFixed(2) + " GiB";
+  if (num >= 1048576) return (num / 1048576).toFixed(1) + " MiB";
+  if (num >= 1024) return (num / 1024).toFixed(0) + " KiB";
+  return num + " B";
+}
+
+function fmtTime(sec) {
+  return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
+}
+
+function sourceLabel(s) {
+  switch (s) {
+    case "bundled": return ["Bundled", "ok"];
+    case "essentials-override": return ["Essentials (Newer)", "warn"];
+    case "essentials-fallback": return ["Essentials", "neutral"];
+    case "download": return ["Download/", "ok"];
+    case "essentials": return ["Essentials", "ok"];
+    case "module": return ["Module", "ok"];
+    case "override": return ["Override", "warn"];
+    default: return ["Missing", "err"];
+  }
+}
+
+function setPill(id, text, cls) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "pill " + (cls || "neutral");
+}
+
+function setBusy(busy) {
+  document.querySelectorAll("[data-act]").forEach((b) => { b.disabled = busy; });
+  document.getElementById("btn-refresh").disabled = busy;
+  document.getElementById("spinner").classList.toggle("active", busy);
+  if (!busy) {
+    const bFlash = document.getElementById("btn-flash-rec");
+    if (bFlash && bFlash.dataset.ready === "0") bFlash.disabled = true;
+    const bBoot = document.getElementById("btn-boot-ios");
+    if (bBoot && bBoot.dataset.ready === "0") bBoot.disabled = true;
+    const bBak = document.getElementById("btn-backup-rec");
+    if (bBak && bBak.dataset.locked === "1") bBak.disabled = true;
+  }
+}
+
+function setProgress(pctStr, running) {
+  const bar = document.getElementById("pbar");
+  if (pctStr && /^\d+%$/.test(pctStr)) {
+    bar.classList.remove("indet");
+    bar.style.width = pctStr;
+  } else if (running) {
+    bar.style.width = "";
+    bar.classList.add("indet");
+  } else {
+    bar.classList.remove("indet");
+    bar.style.width = pctStr === "done" ? "100%" : "0%";
+  }
+}
+
+function setLog(txt) {
+  const el = document.getElementById("log");
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  el.textContent = txt || "";
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function askConfirm(cmd, msg) {
+  pendingCmd = cmd;
+  document.getElementById("confirm-msg").textContent = msg;
+  document.getElementById("confirm-bar").classList.add("show");
+  document.getElementById("confirm-yes").onclick = () => {
+    const c = pendingCmd;
+    hideConfirm();
+    if (c) startTask(c);
+  };
+}
+
+function hideConfirm() {
+  pendingCmd = null;
+  document.getElementById("confirm-bar").classList.remove("show");
+}
+
+async function loadPersist() {
+  const r = await runBin("get-persist");
+  const m = {};
+  r.stdout.trim().split("\n").forEach((l) => { const i = l.indexOf("="); if (i > 0) m[l.slice(0, i)] = l.slice(i + 1); });
+  const on = m.persist === "1";
+  const gb = m.userdata_gb || "4";
+  const have = parseInt(m.installed_userdata_mb || "0", 10);
+  currentPersist = on;
+  document.getElementById("persist-on").checked = on;
+  const sel = document.getElementById("persist-gb");
+  sel.value = gb;
+  sel.disabled = !on;
+  setPill("persist-pill", on ? gb + " GB" : "Off", on ? "ok" : "neutral");
+  const note = document.getElementById("persist-note");
+  if (on && have !== parseInt(gb, 10) * 1024) {
+    note.textContent = "Run Install / Update System once to allocate " + gb + " GB userdata.";
+    note.style.display = "block";
+  } else {
+    note.style.display = "none";
+  }
+  if (!manualDirty) {
+    const ed = document.getElementById("cmdline-editor");
+    if (ed) ed.value = computeEffectiveCmdline(baseCmdline);
+    renderHwToggles();
+  } else {
+    updateBootGuard();
+  }
+}
+
+async function savePersist() {
+  const on = document.getElementById("persist-on").checked ? 1 : 0;
+  const gb = document.getElementById("persist-gb").value;
+  currentPersist = on === 1;
+  const r = await runBin("set-persist " + on + " " + gb);
+  if (r.errno !== 0) setLog((r.stderr || r.stdout).trim());
+  await loadPersist();
+}
+
+function updateDeviceBanner(map) {
+  const dev = (map.device || "").trim();
+  const market = (map.marketname || "").trim();
+  const vmarket = (map.vendor_marketname || "").trim();
+  const model = (map.model || "").trim();
+  const brand = (map.brand || "").trim();
+  const sub = document.getElementById("device-subtitle");
+  const warn = document.getElementById("device-warn-banner");
+  const rawName = market || vmarket || (brand && model ? brand + " " + model : model) || dev || "Unknown device";
+  if (dev === "garnet") {
+    let nice = rawName;
+    if (/poco/i.test(rawName) || /23122PCD1/i.test(model)) nice = "POCO X6 5G";
+    else if (/redmi/i.test(rawName) || /2312DRA50/i.test(model)) nice = "Redmi Note 13 Pro 5G";
+    sub.textContent = nice + " \u2022 iOS 27 Dual-Boot Manager";
+    warn.classList.remove("show");
+    warn.textContent = "";
+  } else if (dev) {
+    sub.textContent = rawName + " (" + dev + ") \u2022 Unsupported";
+    warn.textContent = "Warning: Detected " + rawName + " (" + dev + "). HackiOS Garnet is only intended for POCO X6 5G / Redmi Note 13 Pro 5G (garnet). Do not flash recovery or DSU on unsupported devices.";
+    warn.classList.add("show");
+  } else {
+    sub.textContent = "POCO X6 5G / Redmi Note 13 Pro 5G \u2022 iOS 27 Dual-Boot Manager";
+    warn.classList.remove("show");
+  }
+}
+
+async function loadCmdline() {
+  const r = await runBin("get-cmdline");
+  const cmd = r.errno === 0 && r.stdout.trim()
+    ? r.stdout.trim()
+    : DEFAULT_USER_CMDLINE;
+  if (!manualDirty) {
+    baseCmdline = normalizeCmdline(stripPersist(cmd));
+    const ed = document.getElementById("cmdline-editor");
+    if (ed) ed.value = computeEffectiveCmdline(baseCmdline);
+    renderHwToggles();
+    document.getElementById("cmd-save-status").textContent = r.errno === 0 ? "Synced" : "Default";
+  }
+}
+
+function updateBootGuard() {
+  const bBoot = document.getElementById("btn-boot-ios");
+  const staleBanner = document.getElementById("stale-warn-banner");
+  if (!statusLoaded) return;
+  const part = lastStatus.recovery_part || "recovery";
+  const isHakios = lastStatus.recovery_mode === "hakios";
+  const recBcbOk = lastStatus.recovery_misc_bcb === "yes";
+  const isOutdated = isHakios && lastStatus.recovery_outdated === "yes";
+  const flashedCmd = normalizeCmdline(lastStatus.recovery_flashed_cmdline || "");
+  const ed = document.getElementById("cmdline-editor");
+  const curEff = computeEffectiveCmdline(ed ? ed.value : baseCmdline);
+  const missingBaseline = isHakios && !flashedCmd;
+  const flagsChanged = isHakios && !!flashedCmd && flashedCmd !== curEff;
+  const isDirty = missingBaseline || flagsChanged || manualDirty;
+
+  if (staleBanner) {
+    if (isOutdated && isDirty) {
+      staleBanner.textContent = "Update & flag changes pending: " + part + " does not match the updated module image or your current boot-args. Tap \"Flash iOS 27\" before booting.";
+      staleBanner.className = "stale-warn show";
+    } else if (isOutdated) {
+      staleBanner.textContent = "Update ready: " + part + " still has an older HackiOS image. Tap \"Flash iOS 27\" to apply the updated module image before booting.";
+      staleBanner.className = "stale-warn show";
+    } else if (missingBaseline) {
+      staleBanner.textContent = "Flash required: no flashed boot-args baseline recorded for " + part + ". Tap \"Flash iOS 27\" once before booting.";
+      staleBanner.className = "stale-warn show";
+    } else if (flagsChanged || (isHakios && manualDirty)) {
+      staleBanner.textContent = "Boot-args changed: your current flags differ from what is flashed in " + part + ". Tap \"Flash iOS 27\" before booting.";
+      staleBanner.className = "stale-warn show";
+    } else {
+      staleBanner.className = "stale-warn";
+      staleBanner.textContent = "";
+    }
+  }
+
+  if (bBoot) {
+    const canBoot = isHakios && recBcbOk && !isOutdated && !isDirty;
+    bBoot.dataset.ready = canBoot ? "1" : "0";
+    if (!pollTimer) bBoot.disabled = !canBoot;
+  }
+}
+
+async function resetCmdline() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  manualDirty = false;
+  await runBin("reset-cmdline");
+  await loadCmdline();
+  await loadPersist();
+}
+
+let refreshing = false;
+
+const CACHE_KEY = "hakios_dualboot_cache_v232";
+
+function saveStatusCache(map) {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), map }));
+  } catch (e) {}
+}
+
+function loadStatusCache() {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && parsed.map ? parsed.map : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function applyPersistMap(m) {
+  const on = m.persist === "1";
+  const gb = m.userdata_gb || "4";
+  const have = parseInt(m.installed_userdata_mb || "0", 10);
+  currentPersist = on;
+  const cb = document.getElementById("persist-on");
+  if (cb) cb.checked = on;
+  const sel = document.getElementById("persist-gb");
+  if (sel) {
+    sel.value = gb;
+    sel.disabled = !on;
+  }
+  setPill("persist-pill", on ? gb + " GB" : "Off", on ? "ok" : "neutral");
+  const note = document.getElementById("persist-note");
+  if (note) {
+    if (on && have !== parseInt(gb, 10) * 1024) {
+      setText(note, "Run Install / Update System once to allocate " + gb + " GB userdata.");
+      note.style.display = "block";
+    } else {
+      note.style.display = "none";
+    }
+  }
+}
+
+function applyStatusMap(map, fromCache) {
+  updateDeviceBanner(map);
+
+  const rm = document.getElementById("s-rec-mode");
+  setText(rm, map.recovery_mode === "hakios" ? "HackiOS"
+    : (map.recovery_mode === "stock" ? "Stock" : (map.recovery_mode === "other" ? "Other" : "Unknown")));
+  rm.className = "stat-v " + (map.recovery_mode === "hakios" || map.recovery_mode === "stock" ? "ok" : "warn");
+  setText(document.getElementById("s-rec-part"), map.recovery_bytes ? fmtBytes(map.recovery_bytes) : "");
+
+  const bakOk = map.recovery_backup && map.recovery_backup !== "missing";
+  const bak = document.getElementById("s-bak");
+  setText(bak, bakOk ? "Locked \u00b7 " + fmtBytes(map.recovery_backup) : "Not backed up");
+  bak.className = "stat-v " + (bakOk ? "ok" : "warn");
+
+  const [imgSrcTxt, imgSrcCls] = sourceLabel(map.dualboot_img_source);
+  setPill("img-src-pill", imgSrcTxt, imgSrcCls);
+  const imgEl = document.getElementById("s-img");
+  setText(imgEl, map.dualboot_img && map.dualboot_img !== "missing" ? fmtBytes(map.dualboot_img) : "Missing");
+  imgEl.className = "stat-v " + (map.dualboot_img === "missing" ? "err" : "ok");
+  setText(document.getElementById("s-img-path"), map.dualboot_img_path && map.dualboot_img_path !== "missing" ? map.dualboot_img_path : "");
+
+  const [sysSrcTxt, sysSrcCls] = sourceLabel(map.system_img_source);
+  setPill("sys-src-pill", sysSrcTxt, sysSrcCls);
+  const sysEl = document.getElementById("s-sys");
+  if (map.system_apfs && map.system_apfs !== "missing") {
+    const kind = (map.system_img_kind || "apfs").toUpperCase();
+    setText(sysEl, fmtBytes(map.system_apfs) + " (" + kind + ")");
+    sysEl.className = "stat-v " + (kind === "APFS" ? "ok" : "warn");
+  } else {
+    setText(sysEl, "Not found");
+    sysEl.className = "stat-v warn";
+  }
+  setText(document.getElementById("s-sys-path"), map.system_img_path && map.system_img_path !== "missing" ? map.system_img_path : "");
+
+  const imgBcbOk = map.dualboot_misc_bcb === "yes";
+  const recBcbOk = map.recovery_misc_bcb === "yes";
+  const bcbOk = imgBcbOk && (map.recovery_mode !== "hakios" || recBcbOk);
+  setPill("bcb-pill", bcbOk ? "BCB Safe" : "BCB Missing", bcbOk ? "ok" : "warn");
+
+  if (map.persist === "1" || map.persist === "0") {
+    applyPersistMap(map);
+  }
+  if (!manualDirty && map.base_cmdline) {
+    baseCmdline = normalizeCmdline(stripPersist(map.base_cmdline));
+    const ed = document.getElementById("cmdline-editor");
+    if (ed) ed.value = computeEffectiveCmdline(baseCmdline);
+    setText(document.getElementById("cmd-save-status"), fromCache ? "Cached" : "Synced");
+  }
+
+  const dsuEl = document.getElementById("s-dsu");
+  setText(dsuEl, map.dsu || "Unknown");
+  dsuEl.className = "stat-v mono " + ((map.dsu || "").includes("installed") ? "ok" : "warn");
+
+  lastStatus = map;
+  if (!fromCache) {
+    statusLoaded = true;
+    renderHwToggles();
+  } else {
+    // Paint toggles from cache immediately, but keep Boot/Flash locked until live status confirms.
+    renderHwToggles();
+    const bFlash = document.getElementById("btn-flash-rec");
+    if (bFlash) { bFlash.dataset.ready = "0"; bFlash.disabled = true; }
+    const bBoot = document.getElementById("btn-boot-ios");
+    if (bBoot) { bBoot.dataset.ready = "0"; bBoot.disabled = true; }
+    return;
+  }
+
+  const bFlash = document.getElementById("btn-flash-rec");
+  const canFlash = bakOk && imgBcbOk;
+  bFlash.dataset.ready = canFlash ? "1" : "0";
+  bFlash.disabled = !canFlash;
+
+  updateBootGuard();
+
+  const bBak = document.getElementById("btn-backup-rec");
+  bBak.dataset.locked = bakOk ? "1" : "0";
+  bBak.disabled = bakOk;
+  setText(bBak, bakOk ? "Backup Locked" : "Backup Recovery");
+
+  document.getElementById("btn-restore-rec").style.display = bakOk ? "" : "none";
+  const hasLegacy = map.boot_b_legacy === "yes";
+  document.getElementById("legacy-bootb-box").classList.toggle("show", hasLegacy);
+  document.getElementById("btn-restore-bootb").style.display = hasLegacy ? "" : "none";
+}
+
+function parseKv(text) {
+  const map = {};
+  (text || "").split("\n").forEach((l) => {
+    const i = l.indexOf("=");
+    if (i > 0) map[l.slice(0, i)] = l.slice(i + 1);
+  });
+  return map;
+}
+
+async function runStatusSingleShot() {
+  if (binResolved) {
+    return execShell(BIN + " status");
+  }
+  // Resolve binary path and run status in a single root shell invocation.
+  const cmd =
+    "if [ -x '" + BIN_PRIMARY + "' ]; then echo '__BIN__=" + BIN_PRIMARY + "'; '" + BIN_PRIMARY + "' status; " +
+    "elif [ -x '" + BIN_FALLBACK + "' ]; then echo '__BIN__=" + BIN_FALLBACK + "'; '" + BIN_FALLBACK + "' status; " +
+    "elif [ -f '" + BIN_PRIMARY + "' ]; then echo '__BIN__=sh " + BIN_PRIMARY + "'; sh '" + BIN_PRIMARY + "' status; " +
+    "else echo 'ERROR: hakios-dualboot not found' >&2; exit 1; fi";
+  const r = await execShell(cmd);
+  const lines = (r.stdout || "").split("\n");
+  if (lines.length && lines[0].startsWith("__BIN__=")) {
+    const picked = lines[0].slice(8).trim();
+    if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === "sh " + BIN_PRIMARY) {
+      BIN = picked;
+      binResolved = true;
+    }
+    r.stdout = lines.slice(1).join("\n");
+  }
+  return r;
+}
+
+async function manualRefresh() {
+  if (refreshing) return;
+  refreshing = true;
+  const btn = document.getElementById("btn-refresh");
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add("spinning");
+  }
+  try {
+    const ok = await refresh();
+    if (ok && !lastStatus.base_cmdline) {
+      await Promise.all([loadPersist(), loadCmdline()]);
+    }
+    if (ok && (lastStatus.task_state === "running" || lastStatus.task_state === "done")) {
+      await pollOnce();
+    }
+    if (ok && !pollTimer) {
+      const badge = document.getElementById("task-badge");
+      if (badge && badge.textContent === "Idle") {
+        setLog("Status refreshed.");
+      }
+    }
+  } finally {
+    refreshing = false;
+    if (btn) {
+      btn.disabled = !!pollTimer;
+      btn.classList.remove("spinning");
+    }
+  }
+}
+
+async function refresh() {
+  const r = await runStatusSingleShot();
+  const raw = ((r.stdout || "") + "\n" + (r.stderr || "")).trim();
+  if (r.errno !== 0 && !raw.includes("recovery_mode=")) {
+    setLog("Refresh failed: " + (raw || "Unable to read status."));
+    setPill("bcb-pill", "Status Error", "err");
+    return false;
+  }
+  const map = parseKv(raw);
+  applyStatusMap(map, false);
+  saveStatusCache(map);
+  return true;
+}
+
+function stopTimers() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (secTimer) { clearInterval(secTimer); secTimer = null; }
+}
+
+async function pollOnce() {
+  const r = await runBin("poll-bg");
+  const raw = r.stdout || "";
+  const sep = raw.indexOf("---LOG---\n");
+  const head = sep >= 0 ? raw.slice(0, sep) : raw;
+  const body = sep >= 0 ? raw.slice(sep + 10) : r.stderr;
+  const meta = {};
+  head.trim().split("\n").forEach((l) => {
+    const i = l.indexOf("=");
+    if (i > 0) meta[l.slice(0, i)] = l.slice(i + 1);
+  });
+
+  if (body.trim()) setLog(body.trim());
+  document.getElementById("task-name").textContent = meta.cmd || "";
+
+  if (meta.state === "running") {
+    setBusy(true);
+    setPill("task-badge", meta.pct ? "Running " + meta.pct : "Running", "");
+    setProgress(meta.pct || "", true);
+    if (!pollTimer) pollTimer = setInterval(pollOnce, 500);
+  } else if (meta.state === "done") {
+    stopTimers();
+    setBusy(false);
+    const ok = meta.rc === "0";
+    setPill("task-badge", ok ? "Done" : "Failed (" + (meta.rc || "?") + ")", ok ? "ok" : "err");
+    setProgress(ok ? "done" : "", false);
+    refresh();
+  } else {
+    stopTimers();
+    setBusy(false);
+    setPill("task-badge", "Idle", "neutral");
+    setProgress("", false);
+  }
+}
+
+async function startTask(cmd) {
+  hideConfirm();
+  if (cmd === "flash-recovery" && (manualDirty || saveTimer)) {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    const ed = document.getElementById("cmdline-editor");
+    const saved = await persistCmdline(ed ? ed.value : baseCmdline);
+    if (!saved) {
+      setPill("task-badge", "Error", "err");
+      setLog("Refused to flash: boot arguments failed to save. Fix length/characters and try again.");
+      return;
+    }
+  }
+  stopTimers();
+  setBusy(true);
+  setPill("task-badge", "Starting", "");
+  document.getElementById("task-name").textContent = cmd;
+  startedAt = Date.now();
+  document.getElementById("task-timer").textContent = "00:00";
+  setProgress("", true);
+  setLog("Starting " + cmd + "...");
+
+  const r = await runBin("start-bg " + cmd);
+  if (r.errno !== 0) {
+    setBusy(false);
+    setPill("task-badge", "Error", "err");
+    setProgress("", false);
+    setLog((r.stdout + "\n" + r.stderr).trim() || "Failed to start task.");
+    return;
+  }
+  secTimer = setInterval(() => {
+    document.getElementById("task-timer").textContent = fmtTime(Math.floor((Date.now() - startedAt) / 1000));
+  }, 500);
+  pollTimer = setInterval(pollOnce, 500);
+  pollOnce();
+}
+
+function copyLog() {
+  const txt = document.getElementById("log").textContent || "";
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt);
+  }
+}
+
+function clearLog() { setLog("Ready."); }
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncViewportVars);
+  window.visualViewport.addEventListener("scroll", syncViewportVars);
+}
+window.addEventListener("resize", syncViewportVars);
+syncViewportVars();
+
+(async () => {
+  // Instant first paint from cached snapshot while keeping Flash/Boot locked until live status returns.
+  const cached = loadStatusCache();
+  if (cached) {
+    applyStatusMap(cached, true);
+  } else {
+    renderHwToggles();
+  }
+  const ok = await refresh();
+  if (ok) {
+    if (!lastStatus.base_cmdline) {
+      await Promise.all([loadPersist(), loadCmdline()]);
+    }
+    if (lastStatus.task_state === "running" || lastStatus.task_state === "done") {
+      await pollOnce();
+    } else {
+      setPill("task-badge", "Idle", "neutral");
+      setText(document.getElementById("task-name"), "");
+      setProgress("", false);
+    }
+  } else {
+    await resolveBin();
+    await Promise.all([loadPersist(), loadCmdline(), pollOnce()]);
+  }
+  updateBootGuard();
+})();
+</script>
+</body>
+</html>

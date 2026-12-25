@@ -1,0 +1,19 @@
+#!/sbin/sh
+umask 022
+ui_print() { echo "$1"; }
+OUTFD=$2
+ZIPFILE=$3
+
+if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+  ui_print() { echo -e "ui_print $1\nui_print" >> "/proc/self/fd/$OUTFD"; }
+fi
+
+MODPATH="/data/adb/modules_update/hakios_garnet_dualboot"
+rm -rf "$MODPATH"
+mkdir -p "$MODPATH"
+unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >&2
+chmod 0755 "$MODPATH/action.sh" "$MODPATH/uninstall.sh" "$MODPATH/system/bin/hakios-dualboot"
+chmod 0644 "$MODPATH/module.prop" "$MODPATH/webroot/index.html"
+[ -f "$MODPATH/garnet-ios27-dualboot.img" ] && chmod 0644 "$MODPATH/garnet-ios27-dualboot.img"
+ui_print "- HackiOS Garnet Dual-Boot Manager v1.0 installed"
+exit 0

@@ -1,0 +1,62 @@
+.DS_Store
+__pycache__/
+*.o
+*.dylib
+*.efi
+*.bin
+*.mbn
+*.dtb
+*.ipsw
+*.apfs
+*.metallib
+tools/export.local
+arch/arm64/tools/a64census
+arch/arm64/tools/pacstrip
+darwin/userland/obj26/
+darwin/userland/obj27/
+*.obj
+
+# what tools/boards.py gen writes (the tables the code is built with, for the boards that are there)
+/build/
+# the userland's own builds
+/userland/build/
+# Metal's builds (components/metal/tools/air/mk-host.sh: Mesa for this machine; mk-mesa26-linux.sh, mk-metal-linux.sh)
+/components/metal/build
+# device packages brought in with tools/device.py: garnet is tracked directly in this monorepo
+/arch/arm64/boot/dts/*/
+!/arch/arm64/boot/dts/_template/
+!/arch/arm64/boot/dts/qemu-virt/
+!/arch/arm64/boot/dts/garnet/
+/devices/
+qemu-kernel.log
+
+# the package manager's prefix components/tweaks/tools/mk-jb.sh fetches (Procursus, Sileo, ElleKit): somebody else's packages
+/components/tweaks/jb/
+
+# a phone's own files: garnet fw/ (26 MiB, needed for root26-darwin.apfs) is tracked in this private monorepo;
+# fw-modem/ (108 MiB, for system.apfs) remains in the separate hakios-garnet-ios27-image repo.
+/firmware/*
+!/firmware/README.md
+!/firmware/garnet/
+/firmware/garnet/*
+!/firmware/garnet/fw/
+!/firmware/garnet/fw/**
+!/device/garnet/prebuilt/*.bin
+!/device/garnet/prebuilt/*.dtb
+!/device/garnet/prebuilt/*.fd
+# ... and the vendor's firmware userland/userland/build.sh puts into the small image (userland/README.md): fw-gpu, fw-wifi,
+# fw-audio, fw-haptic, fw-bt, fw-camera beside it
+/userland/fw-*/
+
+# what bench makes and fetches: its logs, the images it sends
+/logs/
+/resident.img
+/usb-payload.bin
+/run-payload.bin
+/run-identity.bin
+
+# made by arch/arm64/boot/build.sh from the device tree of your own IPSW (arch/arm64/boot/mkidentity.py): Apple's data
+/arch/arm64/boot/identity.h
+
+# the board lock bench takes for a run (BOARD.lock at the top)
+/*.lock

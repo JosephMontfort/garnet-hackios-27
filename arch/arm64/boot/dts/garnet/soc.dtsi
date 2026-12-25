@@ -1,0 +1,136 @@
+/dts-v1/;
+
+// Qualcomm Snapdragon 7s Gen 2 (SM7435-AB, "parrot").
+// Sources: live_fdt.dts (POCO X6 5G / garnet) and verified addresses from hakios-xnu-kernel-garnet (main).
+/ {
+	name = "sm7435";
+	description = "Qualcomm Snapdragon 7s Gen 2 (SM7435-AB, parrot)";
+
+	// The clocks the display block's registers need before they can be read: for a "dcs" backlight and
+	// the feature "display-scan".
+	// Offsets from the vendor's clock drivers (gcc-parrot.c, dispcc-parrot.c; the GDSC from the live device tree's
+	// qcom,gdsc@af09000).
+	clocks {
+		gcc = <0x00100000>;             // clock-controller@100000 (qcom,parrot-gcc)
+		gcc-disp-ahb-cbcr = <0x37004>;  // gcc_disp_ahb_clk (kept always on by gcc-parrot.c)
+		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,parrot-dispcc)
+		dispcc-mdss-gdscr = <0x9000>;
+		dispcc-mdss-ahb-cbcr = <0x8094>;
+		dispcc-mdss-pclk0-cbcr = <0x8004>;
+		dispcc-mdss-mdp-cbcr = <0x8008>;
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // mdss_dsi0, reg "dsi_ctrl"
+		intf1 = <0x0ae36000>;           // mdss_dsi0, reg "mdp_intf_base"
+		// Frames shown by address (board: screen { flip-region }). The driver finds which pipe the firmware left
+		// fetching the framebuffer (VIG0 0x5000, DMA0 0x25000, DMA1 0x27000) from the control path; these name VIG0
+		// and CTL_0 (sde-sspp-off, sde-ctl-off).
+		scanout-pipe = <0x0ae05000>;
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae16000>;
+	};
+
+	// The SoC's own pins (TLMM, pinctrl@f000000): GPIO 0's registers are 0x100000 into the block.
+	pins {
+		tlmm = <0x0f100000>;            // pinctrl@f000000 + 0x100000 (verified in soc.args and hakios.focaltech.c)
+	};
+
+	// The PMIC arbiter (qcom,spmi-pmic-arb v7, bus 0): power key (PMK8350, slave 0) and volume-up (PM6450, slave 1).
+	spmi {
+		core = <0x0c400000>;            // "core" (verified in soc.args)
+		cnfg = <0x0c42d000>;            // "cnfg" (bus 0)
+		observer = <0x0c440000>;        // "obsrvr": reads
+		channels = <0x0c500000>;        // "chnls": writes
+		ee = <0>;                       // qcom,ee
+	};
+
+	// The SMMU between the SoC's devices and memory (the GPU has its own in adreno { }).
+	smmu {
+		apps = <0x15000000>;            // apps_smmu
+		audio-stream = <0x1801 0x0>;    // qcom,msm-audio-ion: iommus
+		wifi-stream = <0x04c0 0x1>;     // qcom,icnss@22800000: iommus = <&apps_smmu 0x4c0 1>
+	};
+
+	// IPA v5.2 (qcom,ipa-hw-ver = <0x17> at 0x03e00000; qcom,ipa-cfg-offset = <0x140000>).
+	ipa {
+		version = <52>;                 // IPA v5.2 (0 = default v4.11)
+		regs = <0x03f40000>;            // ipa-base (0x03e00000) + qcom,ipa-cfg-offset (0x140000)
+		sram = <0x03f50000>;            // regs + 0x10000
+		gsi-base = <0x03e04000>;        // reg "gsi-base"
+		fw-memory = <0x89e10000>;       // reserved-memory ipa_gsi_region@89e10000 (0xa000 B)
+		fw-name = "ipa_fws";            // qcom,ipa@3e00000 firmware-names
+		streams = <0x4a0 0x4a2>;        // ipa_smmu_ap, ipa_smmu_uc
+		smem-size = <0xb000>;           // qcom,ipa-q6-smem-size
+	};
+
+	// The low-power audio subsystem's blocks on the microphones' path (verified from live DT).
+	// tx-swr is va_swr_master/swrm-io-base (0x033b0000); va_swr_master has no swrm-hctl-reg (0).
+	// swr-tx-pins/slew verified from lpi_pinctrl@3440000/qcom,lpi-slew-offset-tbl.
+	lpass {
+		tx-macro = <0x03220000>;        // tx-macro@3220000
+		va-macro = <0x033f0000>;        // va-macro@33F0000
+		tx-swr = <0x033b0000>;          // va_swr_master swrm-io-base
+		tx-swr-hctl = <0x00000000>;     // none on va_swr_master
+		lpi = <0x03440000>;             // lpi_pinctrl@3440000
+		lpi-slew = <0x034da000>;        // qcom,slew-reg
+		swr-tx-pins = <0 1 2 14>;       // tx_swr_clk, tx_swr_data0, tx_swr_data1, tx_swr_data2
+		swr-tx-slew = <0 2 4 6>;        // qcom,lpi-slew-offset-tbl[0,1,2,14]
+	};
+
+	// The way to the SoC's other processors: ADSP and other subsystems.
+	ipc {
+		aoss = <0x0c300000>;            // qcom,qmp-mbox
+		ipcc = <0x0ed18000>;            // qcom,ipcc
+		smem = <0x80900000>;            // reserved-memory qcom,smem (verified in soc.args)
+		smem-size = <0x00200000>;
+		smem-lock = <0x01f43000>;       // tcsr_mutex 3 (0x1f40000 + 3 * 0x1000)
+	};
+
+	// RPMh, for the memory bandwidth vote (feature "ddr-rpmh") and regulator requests.
+	rpmh {
+		cmd-db = <0x80860000>;          // reserved-memory qcom,cmd-db (verified in soc.args)
+		cmd-db-size = <0x00020000>;
+		rsc = <0x17a20000>;             // apps_rsc (qcom,rpmh-rsc drv-2, verified in soc.args)
+		tcs-offset = <0xd00>;           // qcom,tcs-offset
+	};
+
+	// Adreno 710 (Gen 7_3_0) blocks.
+	// Sources: live_fdt.dts (kgsl-3d0@3d00000, gmu@3d69000, kgsl-smmu@3da0000) and hakios.adreno710.c.
+	adreno {
+		gpu = <0x03d00000>;             // qcom,kgsl-3d0, reg "kgsl_3d0_reg_memory"
+		gmu = <0x03d6a000>;             // GMU register window (DT reg 0x3d68000; registers relative to 0x3d6a000)
+		gpucc = <0x03d90000>;           // clock-controller@3d90000
+		cx-misc = <0x03d9e000>;         // qcom,kgsl-3d0, reg "cx_misc"
+		rscc = <0x03d50000>;            // qcom,kgsl-3d0, reg "rscc"
+		smmu = <0x03da0000>;            // kgsl-smmu@3da0000
+		pdc = <0x0b270000>;             // qcom,gmu, reg "gmu_pdc"
+		qfprom = <0x221c8000>;          // GARNET_QFPROM_PHYS (hakios.adreno710.c)
+		tsens = <0x0c265000>;           // tsens1 (gpuss-0, gpuss-1)
+	};
+
+	// Temperature sensors (tsens0, tsens1).
+	thermal {
+		tsens = <0x0c263000 0x0c265000>;
+	};
+
+	// CPU frequency hardware (EPSS): 4x Cortex-A55 (silver) + 4x Cortex-A78 (gold).
+	cpufreq {
+		epss = <0x17d91000>;            // freq-domain0 (verified in hakios.cpufreq.c)
+		epss-domain-size = <0x1000>;
+		domain-cores = <4 4>;
+	};
+
+	// What the loader tells the kernel of the machine (verified in xnuloader/loader.c platform_garnet).
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x1B000000>;
+		ufs = <0x01d84000>;             // ufshc@1d84000, reg "ufs_mem"
+		gic-dist = <0x17200000>;        // interrupt-controller@17200000
+		gic-redist = <0x17260000>;
+		cores = <8>;
+		core-shift = <8>;
+		small-cores = <0x0f>;           // cores 0-3 (Cortex-A55)
+		psci = "smc";
+	};
+};

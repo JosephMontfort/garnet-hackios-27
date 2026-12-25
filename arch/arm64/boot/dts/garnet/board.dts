@@ -1,0 +1,196 @@
+/dts-v1/;
+
+// Xiaomi POCO X6 5G (garnet, SM7435-AB).
+// Sources: live_fdt.dts, device/sm7435 (main), and hakios-xnu-kernel-garnet (main).
+/ {
+	name = "garnet";                        // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi POCO X6 5G";
+	soc = "sm7435";
+
+	// Features whose drivers exist in common and whose board/SoC sections are verified for Garnet.
+	// Note: Adreno 710 (Gen 7_3_0) and dual AW88261 (with reset/spksw GPIOs) await driver/feature support.
+	features = "cpufreq-epss", "display-scan", "ddr-rpmh", "battery-uefi", "buttons-pmic", "adsp", "touch-ft3683g", "gpu-a710", "wifi-wcn6750",
+	           "modem-sm7325", "speaker-aw88261", "mic-wcd938x", "haptic-qcom-hv", "bluetooth-wcn6750";
+
+	// Verified DCS panel parameters from live_fdt.dts (qcom,mdss_dsi_n16_36_0d_0a_dsc_vid)
+	// and live /sys/class/backlight/panel0-backlight (max_brightness = 4095, type = raw).
+	// Clock offsets in soc.dtsi (gcc-disp-ahb-cbcr, dispcc-mdss-gdscr, dispcc-mdss-ahb-cbcr)
+	// are already active with fb_hz=120 / dsi0@0x0ae94000 (qcom,dsi-ctrl-hw-v2.6).
+	backlight {
+		type = "dcs";
+		panel-mode = "video";
+		min = <8>;
+		max = <4095>;
+		restore = <307>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The keys on the PMICs (SPMI slave << 8 | high byte of peripheral registers).
+	buttons {
+		pon = <0x013>;                  // pon_hlos@1300 of PMK8350 (slave 0): power and volume-down
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x188>;            // GPIO1 of PM6450 (slave 1)
+		volume-up-name = "GPIO1 of the PM6450";
+	};
+
+	// The PMIC's real-time clock, read once at boot.
+	rtc {
+		peripheral = <0x061>;           // rtc@6100 of PMK8350 (slave 0)
+		name = "the PMK8350's RTC";
+	};
+
+	// FocalTech FT3683G touch controller on QUP1 SE3 SPI (verified in hakios.focaltech.c & live_fdt.dts).
+	// Uses GENI SPI with bitbang fallback; 1.8 V I/O via PM6150L GPIO3 (SPMI 0x4c2), 3.224 V AVDD via ldoe9.
+	touch {
+		serial-engine = <0x00a8c000>; // qupv3_se3_spi
+		clocks = <0x28004 0x28008 0x283a8>; // gcc_qupv3_wrap_1_m_ahb_clk, _s_ahb_clk, _s3_clk
+		vote-register = <0x62008>;   // gcc-parrot.ko: GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1
+		votes = <18 19 20 21 25>;    // core_2x, core, m_ahb, s_ahb, s3
+		bus-pins = <10 11 12 13>;    // MISO, MOSI, CLK, CS
+		interrupt = <98>;
+		reset = <96>;
+		analog-supply = "ldoe9";     // 3.224 V via RPMh VRM; 1.8 V I/O via PM6150L GPIO3
+		coordinates = <1220 2712>;
+	};
+
+	// Dual AW88261 speaker amplifiers on QUP0 SE2 I2C (verified in hakios.speaker.c, live DT, & dmesg).
+	// 0x34 is sound-channel 0 (reset GPIO 43 active-HIGH, spksw GPIO 106, irq GPIO 107); 0x35 is sound-channel 1 (reset GPIO 34 active-HIGH, irq GPIO 48).
+	// TDM-LPAIF_VA-RX-PRIMARY (clk_id 0x208 = 520): LPI GPIOs 6 (sck), 7 (ws), 8 (sd0), 9 (sd1) at func 2 (lpi_pinctrl@3440000).
+	speaker {
+		sda = <24>;
+		scl = <25>;
+		addresses = <0x34 0x35>;
+		interrupts = <107 48>;
+		resets = <43 34>;
+		spksw = <106>;
+		sound-pins = <6 7 8 9>;
+		sound-function = <2>;
+		sound-lpi = <1>;
+		sound-clock-id = <0x208>;
+		sound-lpaif = <3>;
+		sound-sd-line = <1>;
+	};
+
+	// The microphones' codec (WCD938x), reset pin from live_fdt.dts.
+	mic {
+		codec-reset = <102>;
+	};
+
+	// PM8350B HV-Haptics (SPMI slave 3, 0xf000/0xf100/0xf200; live qcom-hv-haptics.ko, DT, & sysfs).
+	// Calibrated LRA frequency: 173.4 Hz (5767 us); DT continuous vmax: 1400 mV, effect max: 3600 mV.
+	haptic-hv {
+		cfg = <0x3f0>;
+		ptn = <0x3f1>;
+		hbst = <0x3f2>;
+		vmax-mv = <1400>;
+		tap-vmax-mv = <2500>;
+		lra-us = <5767>;
+	};
+
+	// The audio DSP (reserved-memory adsp_region@9f500000 in live_fdt.dts).
+	adsp {
+		firmware = "fw";
+		memory = <0x9f500000>;
+		memory-size = <0x03100000>;
+	};
+
+	// Thermal monitoring (TSENS controllers are in soc.dtsi: tsens0=0x0c263000, tsens1=0x0c265000).
+	// Floor frequencies match live Garnet scaling_available_frequencies (A55: 1113.6 MHz, A78: 1190.4 MHz).
+	thermal {
+		floor-mhz = <1113 1190>;
+	};
+
+	// Center punch-hole camera -> no statusbar shift; cont_splash_region at 0xb8000000 (43 MiB).
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x2b00000>;
+	};
+
+	// Adreno 710 (Gen 7_3_0, chip 0x07010000); gpu=1 enables, gpu=0/absent keeps software rendering.
+	gpu {
+		model = "Adreno 710";
+		chip-id = <0x07010000>;
+		firmware = "fw";
+		gmem-kb = <512>;
+		primitive-fifo = <0x00200000>;
+		hang-cycles = <0xcfffff>;
+		uche-cmdq-config = <0x6690e>;
+		speed-fuse = <0x119>;
+		gaming-fuse = <0x130>;
+		highest-bank-bit = <14>;
+		gcc-debug-gpucc = <0x16e>; // debugcc-parrot.ko: gcc_debug_mux_sels[gpu_cc_debug_mux] = 0x16e
+		speeds-khz = <345000 500000 600000 650000 734000 816000 875000 940000>;
+		speed-levels = <64 128 192 224 256 320 384 416>;
+		speed-bus-levels = <2 4 5 6 7 8 8 8>;
+		default-speed = <8>;
+	};
+
+	// The Wi-Fi radio: the WCN6750-class "adrastea" (firmware WLAN.HL.3.4.3, WCN3990 string) on the
+	// SoC's own WPSS DSP. Ground truth from the live device tree (/proc/device-tree):
+	//   reserved-memory wpss_region@85300000  <0x85300000 0x1900000>  the DSP's memory the signed
+	//                                          image (adrastea/wpss.mdt + wpss.b00..b10) is loaded into
+	//   qcom,icnss@22800000 reg <0x22800000 0x800000>  the radio's register window
+	//   smp2p-wpss qcom,smem = <0x269 0x268>   the DSP's and our SMP2P items (617, 616)
+	//   glink-edge qcom,remote-pid = <13>, mboxes = <&ipcc 24 0>  SMEM host 13, IPCC client 24
+	//   glink qcom,wpss_qrtr IPCRTR intents <0x800 5 0x2000 3 0x4400 2>
+	//   remoteproc-wpss qcom,parrot-wpss-pas, firmware-name "adrastea/wpss.mdt", cx/mx 384 uV
+	//   smmu iommus = <&apps_smmu 0x4c0 1>   the radio's DMA stream
+	// Those numbers are the ones board/wifi.c already uses for the first phone; the DSP memory,
+	// the register window and the streams are this phone's. No enable pin. Unlike a WCN6750, this
+	// radio is an adrastea: the host switches its five rails (PM6450 L11/L14, PM6150L L1/L10/L11 at
+	// 752/1304/1800/3312/3312 mV) in board/wifi.c's hakios_wifi_radio_rails(), so the board names
+	// no RPMh rail.
+	// Bring it up on hardware with wifi_step=5 first, then wifi=1 (Documentation/boot-args.md).
+	wifi {
+		radio_model = <0>;
+		dsp_memory = <0x85300000>;
+		dsp_memory_size = <0x01900000>;
+		radio_registers = <0x22800000>;
+		radio_window = <0x00800000>;
+		// The radio is an adrastea (WCN3990-class), not a WCN6750: Xiaomi's own board data for the
+		// phone's region (IN -> bd_n16i.bin), and the firmware's regulatory database.
+		board_data = "bd_n16i.bin";
+		regdb = "regdb.bin";
+	};
+
+	// WCN3990 (Cherokee) Bluetooth on QUP1 SE5 UART (qupv3_se11_4uart@a94000, qupv3_1@ac0000).
+	// Verified from live /proc/device-tree (bt_wcn3990, qupv3_se11_4uart), gcc-parrot.ko, and pinctrl-parrot.ko.
+	// GPIO 14-17 (CTS/RTS/TX/RX) func 1, SPI 358, SW_CTRL GPIO 61, RPMh rails ldob22/ldob14/ldoe1/ldoe10.
+	bt-wcn6750 {
+		serial-engine = <0x00a94000>;
+		wrapper = <0x00ac0000>;
+	};
+
+	// The modem: reserved-memory mpss_region@8bc00000 <0x8bc00000 0xe600000> (230 MiB) is the memory
+	// the signed image (modem.mdt + modem.b00..b30 from /vendor/firmware_mnt/image) is loaded into and
+	// that the modem then uses; qcom,parrot-modem-pas is the node board/mpss.c mirrors. TrustZone's
+	// image id for this modem is not in the tree: board/mpss.c keeps the first phone's 4 and takes
+	// modem_pas=N to try another (a wrong id ends the phone at the authenticate request).
+	modem {
+		memory = <0x8bc00000>;
+		memory_size = <0x0e600000>;
+		pas_id = <4>;
+	};
+
+	// The loader under Mu-Silicium UEFI (verified in xnuloader/loader.c & garnetPkg APRIORI.inc).
+	loader {
+		fb-base = <0xB8000000>;
+		log-other-cpu;
+		uefi-charger;
+	};
+
+	// Mu-Silicium UEFI memory map (verified in uefi/files/Resources/Configs/garnet.toml).
+	uefi {
+		fd-base = <0xA7100000>;
+		fd-size = <0x300000>;
+		header-version = <4>;
+	};
+
+	// Default RAM boot profile for Darwin 27.
+	boot {
+		fastboot-product = "garnet";
+		cpus = <8>;
+		bootargs = "bootcpu=7", "cpufreq=1", "ddr=2", "buttons=1", "battery=1", "adsp=1", "touchscreen=1", "launchd_unsecure_cache=1", "gpu=1", "metal=1", "metal_defer=1", "metal_gmem=1", "metal_gmem_draws=24", "metal_all=1", "adreno_gmem_window=1", "gpu_recover=1", "adreno_speed=8";
+	};
+};

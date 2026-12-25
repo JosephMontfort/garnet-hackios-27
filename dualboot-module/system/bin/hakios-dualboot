@@ -1,0 +1,1460 @@
+#!/system/bin/sh
+# HackiOS Garnet PC-Free Dual-Boot Backend (KernelSU / Magisk / Root Shell)
+set -u
+
+ESSENTIALS="/storage/emulated/0/Download/hackios-xnu-kernel-essentials-27"
+DOWNLOAD_DIR="/storage/emulated/0/Download"
+SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "")
+
+resolve_moddir() {
+  local d="" cand
+  # When invoked through KernelSU overlayfs as /system/bin/hakios-dualboot,
+  # SCRIPT_DIR is /system/bin, so stripping /system/bin would yield "".
+  case "$SCRIPT_DIR" in
+    /*/system/bin) d="${SCRIPT_DIR%/system/bin}" ;;
+  esac
+  if [ -z "$d" ] || [ ! -d "$d" ]; then
+    if [ -d "/data/adb/modules/hakios_garnet_dualboot" ]; then
+      d="/data/adb/modules/hakios_garnet_dualboot"
+    else
+      for cand in /data/adb/modules/*; do
+        [ -d "$cand" ] || continue
+        if [ -f "$cand/garnet-ios27-dualboot.img" ] || [ -f "$cand/system/bin/hakios-dualboot" ]; then
+          d="$cand"
+          break
+        fi
+      done
+    fi
+  fi
+  [ -n "$d" ] || d="/data/adb/modules/hakios_garnet_dualboot"
+  printf '%s' "$d"
+}
+
+MODDIR=$(resolve_moddir)
+SYS_IMG_OVERRIDE="${SYS_IMG:-}"
+BOOT_IMG_OVERRIDE="${BOOT_IMG:-}"
+SYS_IMG=""
+SYS_IMG_SOURCE="missing"
+SYS_IMG_KIND=""
+SYS_IMG_SIZE="missing"
+SYS_IMG_MTIME=0
+BOOT_IMG=""
+BOOT_IMG_SOURCE="missing"
+BOOT_IMG_SIZE="missing"
+LOG_DIR="/storage/emulated/0/Download"
+
+file_stat() {
+  # Sets F_SZ and F_MT for regular file $1 in a single stat call (no full-file read).
+  local line=""
+  F_SZ=""
+  F_MT=0
+  line=$(stat -c '%s %Y' "$1" 2>/dev/null || true)
+  [ -n "$line" ] || return 1
+  F_SZ="${line%% *}"
+  F_MT="${line#* }"
+  case "$F_SZ" in ''|*[!0-9]*) F_SZ="" ;; esac
+  case "$F_MT" in ''|*[!0-9]*) F_MT=0 ;; esac
+  [ -n "$F_SZ" ]
+}
+
+consider_sys_candidate() {
+  local f="$1" src="$2" kind
+  [ -f "$f" ] || return 0
+  file_stat "$f" || return 0
+  case "$f" in
+    *.cpio) kind="cpio" ;;
+    *) kind="apfs" ;;
+  esac
+  if [ -z "$SYS_IMG" ] || [ "$F_MT" -gt "$SYS_IMG_MTIME" ]; then
+    SYS_IMG="$f"
+    SYS_IMG_SOURCE="$src"
+    SYS_IMG_KIND="$kind"
+    SYS_IMG_SIZE="$F_SZ"
+    SYS_IMG_MTIME="$F_MT"
+  fi
+}
+
+resolve_sys_img() {
+  SYS_IMG=""
+  SYS_IMG_SOURCE="missing"
+  SYS_IMG_KIND=""
+  SYS_IMG_SIZE="missing"
+  SYS_IMG_MTIME=0
+  if [ -n "$SYS_IMG_OVERRIDE" ]; then
+    consider_sys_candidate "$SYS_IMG_OVERRIDE" "override"
+    return 0
+  fi
+  consider_sys_candidate "$DOWNLOAD_DIR/system.apfs" "download"
+  consider_sys_candidate "$DOWNLOAD_DIR/system.cpio" "download"
+  consider_sys_candidate "$ESSENTIALS/system.apfs" "essentials"
+  consider_sys_candidate "$ESSENTIALS/system.cpio" "essentials"
+  consider_sys_candidate "$ESSENTIALS/userland/system.apfs" "essentials"
+  consider_sys_candidate "$ESSENTIALS/userland/system.cpio" "essentials"
+  # Fast-path common module locations before falling back to recursive find.
+  if [ -d "$MODDIR" ]; then
+    consider_sys_candidate "$MODDIR/system.apfs" "module"
+    consider_sys_candidate "$MODDIR/system.cpio" "module"
+    if [ -z "$SYS_IMG" ]; then
+      local old_ifs="$IFS" f
+      IFS='
+'
+      for f in $(find "$MODDIR" -maxdepth 4 -type f \( -name 'system.apfs' -o -name 'system.cpio' \) 2>/dev/null || true); do
+        consider_sys_candidate "$f" "module"
+      done
+      IFS="$old_ifs"
+    fi
+  fi
+}
+
+resolve_boot_img() {
+  BOOT_IMG=""
+  BOOT_IMG_SOURCE="missing"
+  BOOT_IMG_SIZE="missing"
+  BOOT_IMG_MTIME=0
+  if [ -n "$BOOT_IMG_OVERRIDE" ]; then
+    if [ -f "$BOOT_IMG_OVERRIDE" ] && file_stat "$BOOT_IMG_OVERRIDE"; then
+      BOOT_IMG="$BOOT_IMG_OVERRIDE"
+      BOOT_IMG_SOURCE="override"
+      BOOT_IMG_SIZE="$F_SZ"
+      BOOT_IMG_MTIME="$F_MT"
+    fi
+    return 0
+  fi
+  local bundled="$MODDIR/garnet-ios27-dualboot.img"
+  local b_sz="" b_mt=0 e_sz="" e_mt=0
+  if [ ! -f "$bundled" ] && [ -d "$MODDIR" ]; then
+    local found_mod=""
+    found_mod=$(find "$MODDIR" -maxdepth 4 -type f -name 'garnet-ios27-dualboot.img' 2>/dev/null | head -n 1 || true)
+    [ -n "$found_mod" ] && bundled="$found_mod"
+  fi
+  local ext="$ESSENTIALS/garnet-ios27-dualboot.img"
+  local have_b=0 have_e=0
+  if [ -f "$bundled" ] && file_stat "$bundled"; then
+    have_b=1; b_sz="$F_SZ"; b_mt="$F_MT"
+  fi
+  if [ -f "$ext" ] && file_stat "$ext"; then
+    have_e=1; e_sz="$F_SZ"; e_mt="$F_MT"
+  fi
+  if [ "$have_b" -eq 1 ] && [ "$have_e" -eq 1 ]; then
+    # Prefer UTC Unix epoch stamped by CI (zip stores TZ-less DOS local time, so UTC builds
+    # look 5.5 h old on IST phones and wrongly lose to stale essentials-27 images).
+    local ep_mt=0
+    if [ -f "$MODDIR/boot_img.epoch" ]; then
+      read -r ep_mt < "$MODDIR/boot_img.epoch" 2>/dev/null || ep_mt=0
+      ep_mt=$(printf '%s' "$ep_mt" | tr -dc '0-9')
+      [ -z "$ep_mt" ] && ep_mt=0
+    fi
+    [ "$ep_mt" -gt 0 ] && b_mt="$ep_mt"
+    if [ "$e_mt" -gt "$b_mt" ]; then
+      BOOT_IMG="$ext"
+      BOOT_IMG_SOURCE="essentials-override"
+      BOOT_IMG_SIZE="$e_sz"
+      BOOT_IMG_MTIME="$e_mt"
+    else
+      BOOT_IMG="$bundled"
+      BOOT_IMG_SOURCE="bundled"
+      BOOT_IMG_SIZE="$b_sz"
+      BOOT_IMG_MTIME="$b_mt"
+    fi
+  elif [ "$have_b" -eq 1 ]; then
+    BOOT_IMG="$bundled"
+    BOOT_IMG_SOURCE="bundled"
+    BOOT_IMG_SIZE="$b_sz"
+    BOOT_IMG_MTIME="$b_mt"
+  elif [ "$have_e" -eq 1 ]; then
+    BOOT_IMG="$ext"
+    BOOT_IMG_SOURCE="essentials-fallback"
+    BOOT_IMG_SIZE="$e_sz"
+    BOOT_IMG_MTIME="$e_mt"
+  fi
+}
+
+BOOT_IMG_MTIME=0
+BACKUP_DIR="/data/adb/hakios-dualboot"
+STATUS_CACHE="${HAKIOS_STATUS_CACHE:-$BACKUP_DIR/status.cache}"
+CMDLINE_CONF="$BACKUP_DIR/cmdline.conf"
+PERSIST_CONF="$BACKUP_DIR/persist.conf"
+DEFAULT_CMDLINE="bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2"
+# xnu-12377 + loader.efi both use BOOT_LINE_LENGTH=3072 (3071 usable chars + NUL).
+# Reserve 171 chars for loader.efi prefixes (worst case 141: debug/serial/lowdma/rd/hv_wdt_pet/ufs_shared_pa/battery_shared_pa; Garnet uses 93).
+# Reserve 100 chars for backend-appended flags (ufs_write=1 var_store=1 metal_arcturus=1 etc.).
+MAX_PAYLOAD_CMDLINE=2900
+MAX_USER_CMDLINE=2800
+TASK_PID="$BACKUP_DIR/task.pid"
+TASK_RC="$BACKUP_DIR/task.rc"
+TASK_LOG="$BACKUP_DIR/task.log"
+TASK_CMD="$BACKUP_DIR/task.cmd"
+BOOT_B_DEV="/dev/block/by-name/boot_b"
+USERDATA_DEV="/dev/block/by-name/userdata"
+GSI_TOOL="/system/bin/gsi_tool"
+REC_STATE="$BACKUP_DIR/recovery.state"
+
+# Resolve target recovery partition cleanly for A/B (Garnet: recovery_a -> /dev/block/sde27, 100 MiB)
+# or non-A/B fallback (/dev/block/by-name/recovery). Never touches boot_a, boot_b, or the inactive slot.
+resolve_recovery() {
+  local slot="${1:-}" name dev real bdev sz partname="" ul
+  [ -n "$slot" ] || slot=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
+  REC_SLOT="$slot"
+  if [ -n "$slot" ] && [ -e "/dev/block/by-name/recovery$slot" ]; then
+    name="recovery$slot"
+  elif [ -e "/dev/block/by-name/recovery" ]; then
+    name="recovery"
+  else
+    die "No recovery partition found under /dev/block/by-name/ (slot='$slot')."
+  fi
+  dev="/dev/block/by-name/$name"
+  real=$(readlink -f "$dev")
+  bdev="${real##*/}"
+  if [ -r "/sys/class/block/$bdev/uevent" ]; then
+    while IFS= read -r ul || [ -n "$ul" ]; do
+      case "$ul" in
+        PARTNAME=*) partname="${ul#PARTNAME=}"; break ;;
+      esac
+    done < "/sys/class/block/$bdev/uevent"
+  fi
+  [ "$partname" = "$name" ] || die "Safety check failed: $real PARTNAME='$partname' != '$name'."
+  sz=$(blockdev --getsize64 "$real" 2>/dev/null || echo 0)
+  [ "$sz" -gt 0 ] || die "Cannot determine size of $dev ($real)."
+  REC_NAME="$name"
+  REC_DEV="$dev"
+  REC_REAL="$real"
+  REC_BYTES="$sz"
+  REC_BAK="$BACKUP_DIR/${name}.orig.img"
+  REC_BAK_SHA="$BACKUP_DIR/${name}.orig.sha256"
+}
+
+rec_state_get() {
+  sed -n "s/^$1=//p" "$REC_STATE" 2>/dev/null | head -n 1
+}
+
+rec_state_set() {
+  mkdir -p "$BACKUP_DIR"
+  { grep -v "^$1=" "$REC_STATE" 2>/dev/null; echo "$1=$2"; } > "$REC_STATE.tmp"
+  mv -f "$REC_STATE.tmp" "$REC_STATE"
+}
+
+rec_head_sha() {
+  local h="" rest=""
+  read -r h rest <<EOF_SHA
+$(dd if="$1" bs=4096 count=1 2>/dev/null | sha256sum)
+EOF_SHA
+  printf '%s' "$h"
+}
+
+detect_recovery_mode() {
+  # Returns: hakios | stock | other | unknown
+  local rec_head bak_head dual_head flashed_head
+  rec_head=$(rec_head_sha "$REC_DEV")
+  [ -n "$rec_head" ] || { echo "unknown"; return 0; }
+  flashed_head=$(rec_state_get "${REC_NAME}_flashed_head_sha")
+  if [ -n "$flashed_head" ] && [ "$rec_head" = "$flashed_head" ]; then
+    echo "hakios"
+    return 0
+  fi
+  if [ -f "$BOOT_IMG" ]; then
+    dual_head=$(rec_head_sha "$BOOT_IMG")
+    if [ -n "$dual_head" ] && [ "$rec_head" = "$dual_head" ]; then
+      echo "hakios"
+      return 0
+    fi
+  fi
+  if [ -s "$REC_BAK" ]; then
+    bak_head=$(rec_head_sha "$REC_BAK")
+    if [ -n "$bak_head" ] && [ "$rec_head" = "$bak_head" ]; then
+      echo "stock"
+      return 0
+    fi
+  fi
+  echo "other"
+}
+
+img_has_xnup() {
+  local img="$1"
+  [ -e "$img" ] || return 1
+  local magic psz ksz tmpd dtb_off ok=1
+  magic=$(dd if="$img" bs=8 count=1 2>/dev/null || true)
+  [ "$magic" = "ANDROID!" ] || return 1
+  psz=$(read_u32le "$img" 36)
+  ksz=$(read_u32le "$img" 8)
+  [ "$psz" -ge 2048 ] && [ "$ksz" -gt 0 ] || return 1
+  tmpd=$(mktemp -d "${TMPDIR:-/data/local/tmp}/hakios-probe.XXXXXX") || return 1
+  dd if="$img" bs="$psz" skip=1 count=$(( (ksz + psz - 1) / psz )) 2>/dev/null | head -c "$ksz" > "$tmpd/k.bin"
+  dtb_off=$(find_dtb_offset "$tmpd/k.bin" "$ksz" 2>/dev/null || true)
+  if [ -n "$dtb_off" ] && head -c "$dtb_off" "$tmpd/k.bin" | gzip -dc > "$tmpd/blob.bin" 2>/dev/null; then
+    find_xnup_offset "$tmpd/blob.bin" >/dev/null 2>&1 && ok=0
+  fi
+  rm -rf "$tmpd"
+  return $ok
+}
+
+MISC_BCB_MARKER="misc_bcb: v1"
+
+img_has_misc_bcb() {
+  local img="$1"
+  [ -e "$img" ] || return 1
+  local magic psz ksz ok=1
+  magic=$(dd if="$img" bs=8 count=1 2>/dev/null || true)
+  [ "$magic" = "ANDROID!" ] || return 1
+  psz=$(read_u32le "$img" 36)
+  ksz=$(read_u32le "$img" 8)
+  [ "$psz" -ge 2048 ] && [ "$ksz" -gt 0 ] || return 1
+  # Fast streaming path: gzip stops cleanly before the appended DTB, and grep -q exits
+  # immediately once loader.efi's "misc_bcb: v1" marker is seen (~30 ms vs ~4.5 s in od|awk).
+  local kpages=$(( (ksz + psz - 1) / psz ))
+  if dd if="$img" bs="$psz" skip=1 count="$kpages" 2>/dev/null | head -c "$ksz" | gzip -dc 2>/dev/null | LC_ALL=C grep -a -F -q "$MISC_BCB_MARKER" 2>/dev/null; then
+    return 0
+  fi
+  # Fallback exact path (handles non-zero padding / unusual gzip trailer behavior).
+  local tmpd dtb_off
+  tmpd=$(mktemp -d "${TMPDIR:-/data/local/tmp}/hakios-bcb.XXXXXX") || return 1
+  dd if="$img" bs="$psz" skip=1 count="$kpages" 2>/dev/null | head -c "$ksz" > "$tmpd/k.bin"
+  dtb_off=$(find_dtb_offset "$tmpd/k.bin" "$ksz" 2>/dev/null || true)
+  if [ -n "$dtb_off" ] && head -c "$dtb_off" "$tmpd/k.bin" | gzip -dc > "$tmpd/blob.bin" 2>/dev/null; then
+    if find_xnup_offset "$tmpd/blob.bin" >/dev/null 2>&1 && LC_ALL=C grep -a -F -q "$MISC_BCB_MARKER" "$tmpd/blob.bin" 2>/dev/null; then
+      ok=0
+    fi
+  fi
+  rm -rf "$tmpd"
+  return $ok
+}
+
+cmd_check_bcb() {
+  resolve_boot_img
+  local img="${1:-$BOOT_IMG}"
+  [ -e "$img" ] || die "Image not found: $img"
+  if img_has_misc_bcb "$img"; then
+    echo "OK: $img passed boot-safety verification (reboot-to-Android guard present)."
+  else
+    die "REFUSED: $img failed boot-safety verification (missing reboot-to-Android guard)."
+  fi
+}
+
+check_boot_b_legacy() {
+  # Returns: yes (legacy dualboot image detected on boot_b), no, or unknown
+  local bak="$BACKUP_DIR/boot_b.orig.img"
+  if [ ! -e "$BOOT_B_DEV" ] || [ ! -s "$bak" ]; then
+    echo "no"
+    return 0
+  fi
+  local cur_head bak_head
+  cur_head=$(rec_head_sha "$BOOT_B_DEV")
+  bak_head=$(rec_head_sha "$bak")
+  if [ -n "$cur_head" ] && [ -n "$bak_head" ] && [ "$cur_head" != "$bak_head" ]; then
+    echo "yes"
+  else
+    echo "no"
+  fi
+}
+
+status_cache_get() {
+  [ -r "$STATUS_CACHE" ] || return 0
+  sed -n "s/^$1=//p" "$STATUS_CACHE" 2>/dev/null | head -n 1
+}
+
+status_cache_set_all() {
+  local dir
+  dir=$(dirname "$STATUS_CACHE")
+  [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || return 0
+  printf '%s\n' "$@" > "$STATUS_CACHE.tmp" 2>/dev/null && mv -f "$STATUS_CACHE.tmp" "$STATUS_CACHE" 2>/dev/null || rm -f "$STATUS_CACHE.tmp" 2>/dev/null || true
+}
+
+rec_state_load() {
+  # Parse recovery.state into variables in a single pass (zero extra forks).
+  RST_FLASHED_HEAD=""
+  RST_FLASHED_EPOCH=""
+  RST_FLASHED_SRC_SHA=""
+  RST_FLASHED_CMDLINE=""
+  [ -r "$REC_STATE" ] || return 0
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    k="${line%%=*}"
+    v="${line#*=}"
+    case "$k" in
+      "${REC_NAME}_flashed_head_sha") RST_FLASHED_HEAD="$v" ;;
+      "${REC_NAME}_flashed_epoch") RST_FLASHED_EPOCH="$v" ;;
+      "${REC_NAME}_flashed_src_sha") RST_FLASHED_SRC_SHA="$v" ;;
+      "${REC_NAME}_flashed_cmdline") RST_FLASHED_CMDLINE="$v" ;;
+    esac
+  done < "$REC_STATE"
+}
+
+detect_recovery_mode_fast() {
+  # Uses precomputed REC_HEAD (4 KiB SHA of $REC_DEV) and cached heads for files.
+  local dual_head="" bak_head=""
+  [ -n "$REC_HEAD" ] || { echo "unknown"; return 0; }
+  if [ -n "$RST_FLASHED_HEAD" ] && [ "$REC_HEAD" = "$RST_FLASHED_HEAD" ]; then
+    echo "hakios"
+    return 0
+  fi
+  if [ -n "$BOOT_IMG" ] && [ -f "$BOOT_IMG" ]; then
+    dual_head="$1"
+    [ -n "$dual_head" ] || dual_head=$(rec_head_sha "$BOOT_IMG")
+    if [ -n "$dual_head" ] && [ "$REC_HEAD" = "$dual_head" ]; then
+      echo "hakios"
+      return 0
+    fi
+  fi
+  if [ -s "$REC_BAK" ]; then
+    bak_head="$2"
+    [ -n "$bak_head" ] || bak_head=$(rec_head_sha "$REC_BAK")
+    if [ -n "$bak_head" ] && [ "$REC_HEAD" = "$bak_head" ]; then
+      echo "stock"
+      return 0
+    fi
+  fi
+  echo "other"
+}
+
+find_bootctl() {
+  for p in /data/adb/ksu/bin/bootctl /system/bin/bootctl /vendor/bin/bootctl; do
+    [ -x "$p" ] && { echo "$p"; return 0; }
+  done
+  command -v bootctl 2>/dev/null && return 0
+  return 1
+}
+
+BOOTCTL=""
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+check_slot_a() {
+  local slot
+  slot=$(getprop ro.boot.slot_suffix)
+  [ "$slot" = "_a" ] || die "Active slot is '$slot' (expected '_a'). Refusing to touch boot_b."
+}
+
+# ---- iOS data persistence (off unless switched on in the web UI) ----
+conf_get() {
+  sed -n "s/^$1=//p" "$PERSIST_CONF" 2>/dev/null | head -n 1
+}
+
+conf_set() {
+  mkdir -p "$BACKUP_DIR"
+  { grep -v "^$1=" "$PERSIST_CONF" 2>/dev/null; echo "$1=$2"; } > "$PERSIST_CONF.tmp"
+  mv -f "$PERSIST_CONF.tmp" "$PERSIST_CONF"
+}
+
+persist_get() {
+  [ "$(conf_get persist)" = 1 ] && echo 1 || echo 0
+}
+
+userdata_gb_get() {
+  local g
+  g=$(conf_get userdata_gb)
+  case "$g" in
+    [1-9]|1[0-6]) echo "$g" ;;
+    *) echo 4 ;;
+  esac
+}
+
+engine_get() {
+  # Always boot with Arcturus Metal engine.
+  echo arcturus
+}
+
+normalize_cmdline() {
+  printf '%s' "$1" | awk '
+    {
+      for (i = 1; i <= NF; i++) toks[++n] = $i
+    }
+    END {
+      for (i = n; i >= 1; i--) {
+        t = toks[i]
+        eq = index(t, "=")
+        k = (eq > 1) ? substr(t, 1, eq - 1) : t
+        if (!(k in seen)) {
+          seen[k] = 1
+          keep[++m] = t
+        }
+      }
+      for (i = m; i >= 1; i--) {
+        printf "%s%s", (i < m ? " " : ""), keep[i]
+      }
+    }
+  '
+}
+
+# the toggles' boot arguments (persistence, always-Arcturus engine) taken out of $1
+strip_persist() {
+  local out="" tok
+  set -f
+  for tok in $1; do
+    case "$tok" in
+      ufs_write=*|var_store=*|metal_arcturus=*) ;;
+      *) out="$out${out:+ }$tok" ;;
+    esac
+  done
+  set +f
+  printf '%s' "$out"
+}
+
+apply_persist() {
+  local out
+  out=$(strip_persist "$1")
+  [ "$(persist_get)" = 1 ] && out="$out ufs_write=1 var_store=1"
+  out="$out metal_arcturus=1"
+  normalize_cmdline "$out"
+}
+
+cmd_get_persist() {
+  echo "persist=$(persist_get)"
+  echo "userdata_gb=$(userdata_gb_get)"
+  echo "installed_userdata_mb=$(conf_get installed_userdata_mb)"
+  echo "engine=$(engine_get)"
+}
+
+cmd_set_engine() {
+  case "${1:-}" in
+    arcturus) conf_set engine arcturus ;;
+    classic) conf_set engine arcturus; echo "Classic engine is not supported; keeping Arcturus." ;;
+    *) die "Usage: hakios-dualboot set-engine <arcturus>" ;;
+  esac
+  echo "Metal engine: $(engine_get)"
+}
+
+cmd_set_persist() {
+  local on="${1:-}" gb="${2:-}"
+  case "$on" in 0|1) ;; *) die "Usage: hakios-dualboot set-persist <0|1> [1-16 GB]" ;; esac
+  if [ -n "$gb" ]; then
+    case "$gb" in [1-9]|1[0-6]) conf_set userdata_gb "$gb" ;; *) die "Size must be 1 to 16 (GB)" ;; esac
+  fi
+  conf_set persist "$on"
+  echo "Persistence: $([ "$on" = 1 ] && echo "ON ($(userdata_gb_get) GB)" || echo OFF)"
+}
+
+cmd_status() {
+  resolve_sys_img
+  resolve_boot_img
+  BOOTCTL=$(find_bootctl || true)
+  local slot="" dev="" model="" marketname="" vendor_marketname="" brand=""
+  local dsu_st sys_sz boot_ok bak_ok="missing" bak_sha="missing" rec_hdr="unknown" rec_mode log_sz="0"
+  local boot_b_legacy img_bcb="no" rec_bcb="no"
+  local prop_line
+  while IFS= read -r prop_line; do
+    case "$prop_line" in
+      "[ro.boot.slot_suffix]: "*) slot="${prop_line#*: [}"; slot="${slot%]}" ;;
+      "[ro.product.device]: "*) dev="${prop_line#*: [}"; dev="${dev%]}" ;;
+      "[ro.product.model]: "*) model="${prop_line#*: [}"; model="${model%]}" ;;
+      "[ro.product.marketname]: "*) marketname="${prop_line#*: [}"; marketname="${marketname%]}" ;;
+      "[ro.product.vendor.marketname]: "*) vendor_marketname="${prop_line#*: [}"; vendor_marketname="${vendor_marketname%]}" ;;
+      "[ro.product.brand]: "*) brand="${prop_line#*: [}"; brand="${brand%]}" ;;
+    esac
+  done <<EOF_PROPS
+$(getprop 2>/dev/null || true)
+EOF_PROPS
+  dsu_st=$("$GSI_TOOL" status 2>&1 | tr '\n' ' ')
+  dsu_st="${dsu_st% }"
+  sys_sz="$SYS_IMG_SIZE"
+  local boot_epoch="" boot_sig="" c_boot_sig="" c_boot_sha="" c_boot_bcb="" c_boot_head="" c_boot_cmd=""
+  local c_bak_sig="" c_bak_head="" c_rec_key="" c_rec_bcb="" cache_dirty=0
+  if [ -r "$STATUS_CACHE" ]; then
+    local cline ck cv
+    while IFS= read -r cline || [ -n "$cline" ]; do
+      ck="${cline%%=*}"; cv="${cline#*=}"
+      case "$ck" in
+        boot_sig) c_boot_sig="$cv" ;;
+        boot_sha) c_boot_sha="$cv" ;;
+        boot_bcb) c_boot_bcb="$cv" ;;
+        boot_head) c_boot_head="$cv" ;;
+        boot_cmd) c_boot_cmd="$cv" ;;
+        bak_sig) c_bak_sig="$cv" ;;
+        bak_head) c_bak_head="$cv" ;;
+        rec_key) c_rec_key="$cv" ;;
+        rec_bcb) c_rec_bcb="$cv" ;;
+      esac
+    done < "$STATUS_CACHE"
+  fi
+  if [ -f "$MODDIR/boot_img.epoch" ]; then
+    read -r boot_epoch < "$MODDIR/boot_img.epoch" 2>/dev/null || boot_epoch=""
+    boot_epoch=$(printf '%s' "$boot_epoch" | tr -dc '0-9')
+  fi
+  local cur_src_sha="" img_head="" img_cmd_cache=""
+  if [ -n "$BOOT_IMG" ] && [ -f "$BOOT_IMG" ]; then
+    boot_ok="$BOOT_IMG_SIZE"
+    boot_sig="${BOOT_IMG}:${BOOT_IMG_SIZE}:${BOOT_IMG_MTIME}:${boot_epoch:-0}"
+    if [ "$boot_sig" = "$c_boot_sig" ] && [ -n "$c_boot_sha" ] && [ -n "$c_boot_bcb" ] && [ -n "$c_boot_head" ]; then
+      cur_src_sha="$c_boot_sha"
+      img_bcb="$c_boot_bcb"
+      img_head="$c_boot_head"
+      img_cmd_cache="$c_boot_cmd"
+    else
+      img_has_misc_bcb "$BOOT_IMG" && img_bcb="yes" || img_bcb="no"
+      cur_src_sha=$(sha256sum "$BOOT_IMG" | awk '{print $1}')
+      img_head=$(rec_head_sha "$BOOT_IMG")
+      cache_dirty=1
+    fi
+  else
+    boot_ok="missing"
+  fi
+  resolve_recovery "$slot"
+  rec_state_load
+  local bak_sig="" bak_head=""
+  if [ -s "$REC_BAK" ] && file_stat "$REC_BAK"; then
+    bak_ok="$F_SZ"
+    bak_sig="${REC_BAK}:${F_SZ}:${F_MT}"
+    if [ "$bak_sig" = "$c_bak_sig" ] && [ -n "$c_bak_head" ]; then
+      bak_head="$c_bak_head"
+    else
+      bak_head=$(rec_head_sha "$REC_BAK")
+      cache_dirty=1
+    fi
+  fi
+  [ -r "$REC_BAK_SHA" ] && read -r bak_sha < "$REC_BAK_SHA" 2>/dev/null || bak_sha="missing"
+  REC_HEAD=""
+  if [ -e "$REC_DEV" ]; then
+    rec_hdr=$(dd if="$REC_DEV" bs=8 count=1 2>/dev/null | tr -cd 'A-Za-z0-9!')
+    [ -n "$rec_hdr" ] || rec_hdr="unknown"
+    REC_HEAD=$(rec_head_sha "$REC_DEV")
+  fi
+  rec_mode=$(detect_recovery_mode_fast "$img_head" "$bak_head")
+  local rec_key="${REC_NAME}:${REC_HEAD}:${RST_FLASHED_HEAD}"
+  if [ "$rec_mode" = "hakios" ]; then
+    if [ "$rec_key" = "$c_rec_key" ] && [ -n "$c_rec_bcb" ]; then
+      rec_bcb="$c_rec_bcb"
+    else
+      img_has_misc_bcb "$REC_DEV" && rec_bcb="yes" || rec_bcb="no"
+      cache_dirty=1
+    fi
+  fi
+  local flashed_epoch="$RST_FLASHED_EPOCH" flashed_src_sha="$RST_FLASHED_SRC_SHA" rec_outdated="no"
+  local base_cmd="" eff_cmd="" flashed_cmd="" rec_cmd_dirty="no" cmd_src="default"
+  flashed_cmd=$(normalize_cmdline "$RST_FLASHED_CMDLINE")
+  if [ -r "$CMDLINE_CONF" ]; then
+    IFS= read -r base_cmd < "$CMDLINE_CONF" 2>/dev/null || true
+    [ -n "$base_cmd" ] && cmd_src="conf"
+  fi
+  if [ -z "$base_cmd" ] && [ -n "$BOOT_IMG" ] && [ -f "$BOOT_IMG" ]; then
+    if [ -n "$img_cmd_cache" ]; then
+      base_cmd="$img_cmd_cache"
+      cmd_src="image"
+    else
+      base_cmd=$(extract_img_cmdline "$BOOT_IMG" 2>/dev/null || true)
+      if [ -n "$base_cmd" ]; then
+        img_cmd_cache="$base_cmd"
+        cmd_src="image"
+        cache_dirty=1
+      fi
+    fi
+  fi
+  [ -n "$base_cmd" ] || base_cmd="$DEFAULT_CMDLINE"
+  base_cmd=$(strip_persist "$base_cmd")
+  local p_on=0 p_gb=4 p_mb="" p_eng="arcturus"
+  if [ -r "$PERSIST_CONF" ]; then
+    local pl pk2 pv2
+    while IFS= read -r pl || [ -n "$pl" ]; do
+      pk2="${pl%%=*}"; pv2="${pl#*=}"
+      case "$pk2" in
+        persist) [ "$pv2" = 1 ] && p_on=1 || p_on=0 ;;
+        userdata_gb) case "$pv2" in [1-9]|1[0-6]) p_gb="$pv2" ;; esac ;;
+        installed_userdata_mb) p_mb="$pv2" ;;
+      esac
+    done < "$PERSIST_CONF"
+  fi
+  eff_cmd=$(strip_persist "$base_cmd")
+  [ "$p_on" = 1 ] && eff_cmd="$eff_cmd ufs_write=1 var_store=1"
+  eff_cmd=$(normalize_cmdline "$eff_cmd metal_arcturus=1")
+  if [ "$rec_mode" = "hakios" ]; then
+    if [ -n "$BOOT_IMG" ] && [ -f "$BOOT_IMG" ]; then
+      if [ -z "$flashed_src_sha" ] || [ "$cur_src_sha" != "$flashed_src_sha" ]; then
+        rec_outdated="yes"
+      fi
+    fi
+    if [ -z "$flashed_cmd" ] || [ "$flashed_cmd" != "$eff_cmd" ]; then
+      rec_cmd_dirty="yes"
+    fi
+  fi
+  if [ "$cache_dirty" = 1 ]; then
+    status_cache_set_all \
+      "boot_sig=$boot_sig" \
+      "boot_sha=$cur_src_sha" \
+      "boot_bcb=$img_bcb" \
+      "boot_head=$img_head" \
+      "boot_cmd=$img_cmd_cache" \
+      "bak_sig=$bak_sig" \
+      "bak_head=$bak_head" \
+      "rec_key=$rec_key" \
+      "rec_bcb=$rec_bcb"
+  fi
+  boot_b_legacy=$(check_boot_b_legacy)
+  log_sz=$(stat -c '%Y %s' "$LOG_DIR"/garnet-ios27-dualboot-log*.txt 2>/dev/null | awk '$1 >= m { m=$1; s=$2 } END { print s+0 }')
+  local t_state="idle" t_cmd="" t_rc=""
+  [ -r "$TASK_CMD" ] && read -r t_cmd < "$TASK_CMD" 2>/dev/null || t_cmd=""
+  if [ -r "$TASK_RC" ]; then
+    read -r t_rc < "$TASK_RC" 2>/dev/null || t_rc=""
+    t_state="done"
+  elif is_task_running; then
+    t_state="running"
+  fi
+  echo "device=$dev"
+  echo "model=$model"
+  echo "marketname=$marketname"
+  echo "vendor_marketname=$vendor_marketname"
+  echo "brand=$brand"
+  echo "slot=$slot"
+  echo "dsu=$dsu_st"
+  echo "system_apfs=$sys_sz"
+  echo "system_img_path=${SYS_IMG:-missing}"
+  echo "system_img_source=$SYS_IMG_SOURCE"
+  echo "system_img_kind=${SYS_IMG_KIND:-none}"
+  echo "dualboot_img=$boot_ok"
+  echo "dualboot_img_path=${BOOT_IMG:-missing}"
+  echo "dualboot_img_source=$BOOT_IMG_SOURCE"
+  echo "dualboot_img_epoch=${boot_epoch:-unknown}"
+  echo "dualboot_misc_bcb=$img_bcb"
+  echo "recovery_part=$REC_NAME"
+  echo "recovery_real=$REC_REAL"
+  echo "recovery_bytes=$REC_BYTES"
+  echo "recovery_backup=$bak_ok"
+  echo "recovery_backup_sha=${bak_sha:-missing}"
+  echo "recovery_magic=$rec_hdr"
+  echo "recovery_mode=$rec_mode"
+  echo "recovery_flashed_epoch=${flashed_epoch:-unknown}"
+  echo "recovery_outdated=$rec_outdated"
+  echo "recovery_flashed_cmdline=$flashed_cmd"
+  echo "recovery_cmdline_dirty=$rec_cmd_dirty"
+  echo "effective_cmdline=$eff_cmd"
+  echo "base_cmdline=$base_cmd"
+  echo "cmdline_source=$cmd_src"
+  echo "recovery_misc_bcb=$rec_bcb"
+  echo "boot_b_legacy=$boot_b_legacy"
+  echo "log_size=$log_sz"
+  echo "bootctl=${BOOTCTL:-missing}"
+  echo "persist=$p_on"
+  echo "userdata_gb=$p_gb"
+  echo "installed_userdata_mb=$p_mb"
+  echo "engine=$p_eng"
+  echo "task_state=$t_state"
+  echo "task_cmd=$t_cmd"
+  echo "task_rc=$t_rc"
+}
+
+validate_cmdline() {
+  local s="$1"
+  local max_len="${2:-$MAX_PAYLOAD_CMDLINE}"
+  local len=${#s}
+  [ "$len" -le "$max_len" ] || die "cmdline length ($len) exceeds ${max_len}-char limit"
+  case "$s" in
+    *"
+"*) die "cmdline must be a single line" ;;
+  esac
+  local clean
+  clean=$(printf '%s' "$s" | tr -cd ' -~')
+  [ "$clean" = "$s" ] || die "cmdline contains non-printable ASCII characters"
+}
+
+read_u32le() {
+  dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -v -tu1 | awk '{printf "%.0f", $1 + $2*256 + $3*65536 + $4*16777216}'
+}
+
+write_u32le() {
+  local v="$1"
+  printf "\\$(printf '%03o' $((v & 255)))\\$(printf '%03o' $(((v >> 8) & 255)))\\$(printf '%03o' $(((v >> 16) & 255)))\\$(printf '%03o' $(((v >> 24) & 255)))"
+}
+
+find_xnup_offset() {
+  local blob="$1"
+  # BootShim (176) + UEFI FD (0x300000 = 3145728) = 3145904
+  local magic
+  magic=$(dd if="$blob" bs=1 skip=3145904 count=4 2>/dev/null || true)
+  if [ "$magic" = "XNUP" ]; then
+    echo 3145904
+    return 0
+  fi
+  return 1
+}
+
+find_dtb_offset() {
+  local kfile="$1" ksz="$2"
+  # DTB is appended after gzip(blob); scan the tail (~1.5 MiB, 4096-aligned) for FDT magic 0xd00dfeed where off + totalsize == ksz
+  local tail_start=0
+  if [ "$ksz" -gt 1572864 ]; then
+    tail_start=$(( ((ksz - 1572864) / 4096) * 4096 ))
+  fi
+  dd if="$kfile" bs=4096 skip=$((tail_start / 4096)) 2>/dev/null | od -An -v -tu1 | awk -v base="$tail_start" -v ksz="$ksz" '
+    { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+    END {
+      for (i = 0; i + 8 <= n; i++) {
+        if (b[i] == 208 && b[i+1] == 13 && b[i+2] == 254 && b[i+3] == 237) {
+          ts = b[i+4]*16777216 + b[i+5]*65536 + b[i+6]*256 + b[i+7]
+          if (base + i + ts == ksz) {
+            printf "%.0f", base + i
+            exit 0
+          }
+        }
+      }
+      exit 1
+    }'
+}
+
+extract_img_cmdline() {
+  local img="$1"
+  [ -f "$img" ] || return 1
+  local magic psz ksz
+  magic=$(dd if="$img" bs=8 count=1 2>/dev/null || true)
+  [ "$magic" = "ANDROID!" ] || return 1
+  psz=$(read_u32le "$img" 36)
+  ksz=$(read_u32le "$img" 8)
+  [ "$psz" -gt 0 ] && [ "$ksz" -gt 0 ] || return 1
+  local tmpd
+  tmpd=$(mktemp -d "${TMPDIR:-/data/local/tmp}/hakios-cmd.XXXXXX") || return 1
+  dd if="$img" bs="$psz" skip=1 count=$(( (ksz + psz - 1) / psz )) 2>/dev/null | head -c "$ksz" > "$tmpd/k.bin"
+  local dtb_off
+  dtb_off=$(find_dtb_offset "$tmpd/k.bin" "$ksz") || { rm -rf "$tmpd"; return 1; }
+  if ! head -c "$dtb_off" "$tmpd/k.bin" | gzip -dc > "$tmpd/blob.bin" 2>/dev/null; then
+    rm -rf "$tmpd"
+    return 1
+  fi
+  local xoff
+  xoff=$(find_xnup_offset "$tmpd/blob.bin") || { rm -rf "$tmpd"; return 1; }
+  local total_sz pos end_off found=""
+  total_sz=$(read_u32le "$tmpd/blob.bin" $((xoff + 4)))
+  pos=$((xoff + 8))
+  end_off=$((xoff + 8 + total_sz))
+  while [ $((pos + 24)) -le "$end_off" ]; do
+    local ename esz
+    ename=$(dd if="$tmpd/blob.bin" bs=1 skip="$pos" count=16 2>/dev/null | tr -d '\0')
+    [ -n "$ename" ] || break
+    esz=$(read_u32le "$tmpd/blob.bin" $((pos + 16)))
+    pos=$((pos + 24))
+    if [ "$ename" = "cmdline" ]; then
+      found=$(dd if="$tmpd/blob.bin" bs=1 skip="$pos" count="$esz" 2>/dev/null | tr -d '\0')
+      break
+    fi
+    pos=$((pos + esz + ((16 - (esz % 16)) % 16)))
+  done
+  rm -rf "$tmpd"
+  printf '%s' "$found"
+}
+
+patch_dualboot_img() {
+  local src="$1" dst="$2" new_cmd="$3"
+  validate_cmdline "$new_cmd"
+  [ -f "$src" ] || die "Source image not found: $src"
+  local magic psz ksz rsz
+  magic=$(dd if="$src" bs=8 count=1 2>/dev/null || true)
+  [ "$magic" = "ANDROID!" ] || die "$src does not have ANDROID! boot header"
+  psz=$(read_u32le "$src" 36)
+  ksz=$(read_u32le "$src" 8)
+  rsz=$(read_u32le "$src" 16)
+  [ "$psz" -ge 2048 ] && [ "$ksz" -gt 0 ] || die "Invalid ANDROID! header in $src"
+
+  local tmpd
+  tmpd=$(mktemp -d "${TMPDIR:-/data/local/tmp}/hakios-patch.XXXXXX") || die "mktemp failed"
+  trap 'rm -rf "${tmpd:-}"' EXIT 2>/dev/null || true
+
+  local kpages=$(( (ksz + psz - 1) / psz ))
+  local rpages=$(( (rsz + psz - 1) / psz ))
+  dd if="$src" bs="$psz" count=1 of="$tmpd/hdr.bin" 2>/dev/null
+  dd if="$src" bs="$psz" skip=1 count="$kpages" 2>/dev/null | head -c "$ksz" > "$tmpd/k.bin"
+  if [ "$rpages" -gt 0 ]; then
+    dd if="$src" bs="$psz" skip=$((1 + kpages)) count="$rpages" of="$tmpd/ramdisk.pages" 2>/dev/null
+  else
+    : > "$tmpd/ramdisk.pages"
+  fi
+
+  local dtb_off
+  dtb_off=$(find_dtb_offset "$tmpd/k.bin" "$ksz") || { rm -rf "$tmpd"; die "Failed to locate DTB trailer in kernel"; }
+  tail -c $((ksz - dtb_off)) "$tmpd/k.bin" > "$tmpd/dtb.bin"
+  head -c "$dtb_off" "$tmpd/k.bin" | gzip -dc > "$tmpd/blob.bin" 2>/dev/null || { rm -rf "$tmpd"; die "Failed to decompress kernel blob"; }
+
+  local xoff
+  xoff=$(find_xnup_offset "$tmpd/blob.bin") || { rm -rf "$tmpd"; die "XNUP payload not found at expected offset"; }
+  local total_sz pos end_off has_loader=0 cmd_entry_off=-1
+  total_sz=$(read_u32le "$tmpd/blob.bin" $((xoff + 4)))
+  pos=$((xoff + 8))
+  end_off=$((xoff + 8 + total_sz))
+
+  while [ $((pos + 24)) -le "$end_off" ]; do
+    local ename esz
+    ename=$(dd if="$tmpd/blob.bin" bs=1 skip="$pos" count=16 2>/dev/null | tr -d '\0')
+    [ -n "$ename" ] || break
+    [ "$ename" = "loader.efi" ] && has_loader=1
+    esz=$(read_u32le "$tmpd/blob.bin" $((pos + 16)))
+    if [ "$ename" = "cmdline" ]; then
+      cmd_entry_off=$pos
+      break
+    fi
+    pos=$((pos + 24 + esz + ((16 - (esz % 16)) % 16)))
+  done
+
+  [ "$has_loader" -eq 1 ] || { rm -rf "$tmpd"; die "XNUP payload is missing loader.efi"; }
+  if [ "$cmd_entry_off" -lt 0 ]; then
+    # No existing cmdline entry; insert before trailing 24-byte zero sentinel
+    cmd_entry_off=$((end_off - 24))
+  fi
+
+  # Copy blob prefix up to cmd_entry_off
+  dd if="$tmpd/blob.bin" bs=4096 count=$((cmd_entry_off / 4096)) of="$tmpd/blob_new.bin" 2>/dev/null
+  local rem=$((cmd_entry_off % 4096))
+  if [ "$rem" -gt 0 ]; then
+    dd if="$tmpd/blob.bin" bs=1 skip=$((cmd_entry_off - rem)) count="$rem" >> "$tmpd/blob_new.bin" 2>/dev/null
+  fi
+
+  # Write new cmdline entry if non-empty
+  local new_xnup_total
+  if [ -n "$new_cmd" ]; then
+    local csz=$(( ${#new_cmd} + 1 ))
+    local cpad=$(( (16 - (csz % 16)) % 16 ))
+    printf 'cmdline\0\0\0\0\0\0\0\0\0' >> "$tmpd/blob_new.bin"
+    write_u32le "$csz" >> "$tmpd/blob_new.bin"
+    write_u32le 0 >> "$tmpd/blob_new.bin"
+    printf '%s\0' "$new_cmd" >> "$tmpd/blob_new.bin"
+    [ "$cpad" -gt 0 ] && dd if=/dev/zero bs=1 count="$cpad" >> "$tmpd/blob_new.bin" 2>/dev/null
+  fi
+  # Trailing 24-byte null terminator
+  dd if=/dev/zero bs=1 count=24 >> "$tmpd/blob_new.bin" 2>/dev/null
+
+  local new_blob_sz
+  new_blob_sz=$(wc -c < "$tmpd/blob_new.bin" | tr -d ' ')
+  new_xnup_total=$((new_blob_sz - xoff - 8))
+  # Pad blob to 16 bytes
+  local bpad=$(( (16 - (new_blob_sz % 16)) % 16 ))
+  [ "$bpad" -gt 0 ] && dd if=/dev/zero bs=1 count="$bpad" >> "$tmpd/blob_new.bin" 2>/dev/null
+
+  # Patch XNUP total_size at xoff + 4 in-place
+  write_u32le "$new_xnup_total" | dd of="$tmpd/blob_new.bin" bs=1 seek=$((xoff + 4)) count=4 conv=notrunc 2>/dev/null
+
+  # Compress blob_new.bin + append dtb.bin
+  gzip -6 -c < "$tmpd/blob_new.bin" > "$tmpd/k_new.bin"
+  cat "$tmpd/dtb.bin" >> "$tmpd/k_new.bin"
+  local new_ksz
+  new_ksz=$(wc -c < "$tmpd/k_new.bin" | tr -d ' ')
+  local new_kpad=$(( (psz - (new_ksz % psz)) % psz ))
+
+  # Patch kernel_size at offset 8 in hdr.bin
+  write_u32le "$new_ksz" | dd of="$tmpd/hdr.bin" bs=1 seek=8 count=4 conv=notrunc 2>/dev/null
+
+  # Assemble dst
+  cat "$tmpd/hdr.bin" "$tmpd/k_new.bin" > "$dst.tmp"
+  [ "$new_kpad" -gt 0 ] && dd if=/dev/zero bs=1 count="$new_kpad" >> "$dst.tmp" 2>/dev/null
+  cat "$tmpd/ramdisk.pages" >> "$dst.tmp"
+  mv -f "$dst.tmp" "$dst"
+  rm -rf "$tmpd"
+  trap - EXIT 2>/dev/null || true
+
+  # Verify patched cmdline round-trip
+  local verify_cmd
+  verify_cmd=$(extract_img_cmdline "$dst") || die "Patched image verification failed"
+  [ "$verify_cmd" = "$new_cmd" ] || die "Patched cmdline mismatch ('$verify_cmd' != '$new_cmd')"
+}
+
+cmd_get_cmdline() {
+  if [ -f "$CMDLINE_CONF" ]; then
+    normalize_cmdline "$(strip_persist "$(cat "$CMDLINE_CONF")")"
+    echo
+    return 0
+  fi
+  resolve_boot_img
+  local cur
+  cur=$(extract_img_cmdline "$BOOT_IMG" 2>/dev/null || true)
+  if [ -n "$cur" ]; then
+    printf '%s\n' "$(normalize_cmdline "$(strip_persist "$cur")")"
+  else
+    printf '%s\n' "$(normalize_cmdline "$DEFAULT_CMDLINE")"
+  fi
+}
+
+cmd_set_cmdline() {
+  local val
+  val=$(normalize_cmdline "$(strip_persist "${1:-}")")
+  validate_cmdline "$val" "$MAX_USER_CMDLINE"
+  mkdir -p "$BACKUP_DIR"
+  printf '%s\n' "$val" > "$CMDLINE_CONF"
+  echo "Saved boot arguments (${#val}/${MAX_USER_CMDLINE} chars): $val"
+}
+
+cmd_reset_cmdline() {
+  rm -f "$CMDLINE_CONF"
+  echo "Reset boot arguments to image default."
+}
+
+cmd_patch_img() {
+  resolve_boot_img
+  local src="${1:-$BOOT_IMG}" dst="${2:-}" cmd
+  cmd=$(normalize_cmdline "${3:-}")
+  [ -n "$dst" ] || die "Usage: hakios-dualboot patch-img <src> <dst> <cmdline>"
+  patch_dualboot_img "$src" "$dst" "$cmd"
+  echo "Patched $dst (${#cmd}/${MAX_PAYLOAD_CMDLINE} chars): $cmd"
+}
+
+cmd_install_dsu() {
+  resolve_sys_img
+  local img="${1:-$SYS_IMG}"
+  [ -x "$GSI_TOOL" ] || die "gsi_tool not found at $GSI_TOOL"
+  [ -n "$img" ] && [ -f "$img" ] || die "No system.apfs found (checked Download/, hackios-xnu-kernel-essentials-27/, and module directory)."
+  echo "Selected system image: $img (source: $SYS_IMG_SOURCE)"
+  case "$img" in
+    *.cpio) die "Detected system.cpio ($img), but DSU installation requires a 4096-byte-aligned system.apfs image." ;;
+  esac
+
+  local size avail_kb need_kb
+  size=$(wc -c < "$img" | tr -d ' ')
+  awk -v s="$size" 'BEGIN { exit (s > 0 ? 0 : 1) }' || die "system.apfs is empty"
+  awk -v s="$size" 'BEGIN { exit (s % 4096 == 0 ? 0 : 1) }' || die "system.apfs size ($size) is not 4096-byte aligned"
+
+  avail_kb=$(df -Pk /data | awk 'NR==2 {print $4}')
+  # userdata_gsi: 64 MiB (the iOS log only) with persistence off; with it on, the size chosen in the web UI
+  # (its first 64 MiB the log, the rest iOS /private/var)
+  local ud_mb=64 ud_bytes
+  [ "$(persist_get)" = 1 ] && ud_mb=$(($(userdata_gb_get) * 1024))
+  ud_bytes=$(awk -v m="$ud_mb" 'BEGIN { printf "%.0f", m * 1048576 }')
+  # An update keeps userdata_gsi (iOS /private/var) when a DSU of the same userdata size is there. `gsi_tool
+  # install` cannot: it deletes and re-creates userdata every time (gsid PartitionInstaller::Preallocate), so
+  # every new system.apfs booted as a factory-fresh iOS. `create-partition` replaces the named partition alone.
+  local keep=0 installed=0
+  "$GSI_TOOL" status 2>/dev/null | grep -qE "installed|running" && installed=1
+  [ "$installed" = 1 ] && [ "$(conf_get installed_userdata_mb)" = "$ud_mb" ] && keep=1
+  need_kb=$(awk -v s="$size" -v m="$ud_mb" -v k="$keep" 'BEGIN { printf "%.0f", (s / 1024) + (k ? 0 : m * 1024) + 1048576 }')
+  awk -v a="${avail_kb:-0}" -v n="$need_kb" 'BEGIN { exit (a >= n ? 0 : 1) }' || die "Insufficient /data free space (${avail_kb} KiB < ${need_kb} KiB)"
+  echo "Persistence: $([ "$(persist_get)" = 1 ] && echo ON || echo OFF); DSU userdata: ${ud_mb} MB"
+
+  if [ "$keep" = 1 ]; then
+    echo "Updating system.apfs only ($size bytes, 1-3 min): iOS data in the DSU is KEPT."
+    if ! cat "$img" | "$GSI_TOOL" create-partition --partition-name system --size "$size"; then
+      "$GSI_TOOL" cancel >/dev/null 2>&1 || true    # drops the half-written system image only
+      die "system-only update failed; iOS data was NOT wiped. Run it again, or use 'Wipe DSU Allocation' to start over"
+    fi
+  else
+    if [ "$installed" = 1 ]; then
+      echo "WARNING: userdata size differs from the installed DSU: iOS data is ERASED by this install."
+      "$GSI_TOOL" disable >/dev/null 2>&1 || true
+      "$GSI_TOOL" wipe || die "gsi_tool wipe failed"
+    fi
+    echo "Installing $img ($size bytes) into DSU via pipe (1-3 min)..."
+    if ! cat "$img" | "$GSI_TOOL" install --gsi-size "$size" --userdata-size "$ud_bytes" --no-reboot; then
+      echo "Install failed; cleaning up..."
+      "$GSI_TOOL" cancel >/dev/null 2>&1 || true
+      "$GSI_TOOL" wipe >/dev/null 2>&1 || true
+      die "gsi_tool install failed"
+    fi
+  fi
+
+  "$GSI_TOOL" disable || die "gsi_tool disable failed"
+  conf_set installed_userdata_mb "$ud_mb"
+  echo "DSU installed and disabled for Android boots:"
+  "$GSI_TOOL" status
+}
+
+cmd_wipe_dsu() {
+  [ -x "$GSI_TOOL" ] || die "gsi_tool not found"
+  "$GSI_TOOL" disable >/dev/null 2>&1 || true
+  "$GSI_TOOL" wipe || die "gsi_tool wipe failed"
+  conf_set installed_userdata_mb ""
+  echo "DSU wiped."
+}
+
+cmd_backup_recovery() {
+  local force=0
+  [ "${1:-}" = "--force" ] && force=1
+  resolve_recovery
+  mkdir -p "$BACKUP_DIR"
+
+  if [ -s "$REC_BAK" ] && [ "$force" -ne 1 ]; then
+    local cur_sz
+    cur_sz=$(wc -c < "$REC_BAK" | tr -d ' ')
+    if [ "$cur_sz" -eq "$REC_BYTES" ]; then
+      die "Verified stock backup already exists at $REC_BAK ($cur_sz bytes). Refusing to overwrite it (pass --force only if you are sure $REC_NAME currently holds untouched stock recovery)."
+    fi
+  fi
+
+  local mode
+  mode=$(detect_recovery_mode)
+  if [ "$mode" = "hakios" ]; then
+    die "REFUSED: $REC_NAME currently appears to contain HackiOS UEFI, not stock recovery! Restore stock recovery first instead of overwriting your stock backup."
+  fi
+  if img_has_xnup "$REC_DEV"; then
+    die "REFUSED: $REC_NAME contains an XNUP (HackiOS UEFI) payload! Restore stock recovery before taking a stock backup."
+  fi
+
+  local bak_tmp="$REC_BAK.tmp"
+  echo "Backing up untouched $REC_NAME ($REC_REAL, $REC_BYTES bytes) to $REC_BAK..."
+  dd if="$REC_DEV" of="$bak_tmp" bs=4096 conv=fsync || {
+    rm -f "$bak_tmp"
+    die "$REC_NAME backup failed"
+  }
+  local tmp_sz dev_sha bak_sha
+  tmp_sz=$(wc -c < "$bak_tmp" | tr -d ' ')
+  [ "$tmp_sz" -eq "$REC_BYTES" ] || {
+    rm -f "$bak_tmp"
+    die "$REC_NAME backup size mismatch ($tmp_sz != $REC_BYTES)"
+  }
+  dev_sha=$(sha256sum "$REC_DEV" | awk '{print $1}')
+  bak_sha=$(sha256sum "$bak_tmp" | awk '{print $1}')
+  [ -n "$dev_sha" ] && [ "$dev_sha" = "$bak_sha" ] || {
+    rm -f "$bak_tmp"
+    die "$REC_NAME backup SHA-256 mismatch ($dev_sha != $bak_sha)"
+  }
+  mv -f "$bak_tmp" "$REC_BAK" || die "Failed to finalize $REC_BAK"
+  printf '%s\n' "$bak_sha" > "$REC_BAK_SHA"
+  chmod 0600 "$REC_BAK" "$REC_BAK_SHA"
+  echo "Stock $REC_NAME backup verified and locked."
+  echo "Backup: $REC_BAK ($REC_BYTES bytes)"
+  echo "SHA-256: $bak_sha"
+  echo "boot_a and boot_b were NOT touched."
+}
+
+cmd_flash_recovery() {
+  resolve_boot_img
+  local img="${1:-$BOOT_IMG}"
+  resolve_recovery
+  [ -n "$img" ] && [ -f "$img" ] || die "Dual-boot image not found (checked module bundle and $ESSENTIALS)."
+  echo "Selected dual-boot image: $img (source: $BOOT_IMG_SOURCE)"
+
+  # Strictly require an existing verified stock backup — NEVER overwrite or auto-backup here!
+  [ -s "$REC_BAK" ] || die "No stock recovery backup found at $REC_BAK. Run 'Backup Recovery' FIRST before flashing HackiOS to $REC_NAME."
+  local bak_sz
+  bak_sz=$(wc -c < "$REC_BAK" | tr -d ' ')
+  [ "$bak_sz" -eq "$REC_BYTES" ] || die "Stock backup size mismatch ($bak_sz != $REC_BYTES). Refusing to flash $REC_NAME."
+
+  local magic size
+  magic=$(dd if="$img" bs=8 count=1 2>/dev/null)
+  [ "$magic" = "ANDROID!" ] || die "$img does not have ANDROID! boot header"
+
+  size=$(wc -c < "$img" | tr -d ' ')
+  [ "$size" -le "$REC_BYTES" ] || die "Image ($size B) exceeds $REC_NAME ($REC_BYTES B)"
+
+  # Safety gate: refuse images lacking the reboot-to-Android recovery guard.
+  img_has_misc_bcb "$img" || die "REFUSED: $img failed boot-safety verification (missing reboot-to-Android guard)."
+
+  mkdir -p "$BACKUP_DIR"
+  local flash_img="$img"
+  local patched_tmp=""
+  local base="" eff="" img_base="" saved=0
+  if [ -f "$CMDLINE_CONF" ]; then
+    base=$(cat "$CMDLINE_CONF" 2>/dev/null || true)
+    [ -n "$base" ] && saved=1
+  fi
+  img_base=$(extract_img_cmdline "$img" 2>/dev/null || true)
+  [ -n "$base" ] || base="$img_base"
+  if [ -n "$base" ]; then
+    eff=$(apply_persist "$base")
+    local img_norm
+    img_norm=$(normalize_cmdline "$img_base")
+    if [ "$saved" = 1 ] || [ "$eff" != "$img_norm" ]; then
+      patched_tmp="$BACKUP_DIR/recovery.patched.img"
+      echo "Patching boot arguments (${#eff}/${MAX_PAYLOAD_CMDLINE} chars): $eff"
+      patch_dualboot_img "$img" "$patched_tmp" "$eff"
+      flash_img="$patched_tmp"
+      size=$(wc -c < "$flash_img" | tr -d ' ')
+      [ "$size" -le "$REC_BYTES" ] || { rm -f "$patched_tmp"; die "Patched image ($size B) exceeds $REC_NAME ($REC_BYTES B)"; }
+    fi
+  else
+    die "The image's boot arguments cannot be read, so persistence or Arcturus cannot be added. Save the boot arguments once in the web UI, then flash again."
+  fi
+  echo "Persistence in this boot image: $([ "$(persist_get)" = 1 ] && echo ON || echo OFF); Metal engine: $(engine_get)"
+  echo "Using existing verified stock backup: $REC_BAK (untouched)."
+
+  echo "Flashing $flash_img ($size bytes) to $REC_NAME ($REC_REAL)..."
+  img_has_misc_bcb "$flash_img" || { rm -f "$patched_tmp"; die "REFUSED: final image $flash_img failed boot-safety verification."; }
+  dd if="$flash_img" of="$REC_DEV" bs=4096 conv=notrunc,fsync || { rm -f "$patched_tmp"; die "dd to $REC_NAME failed"; }
+
+  local src_sha orig_src_sha dst_sha head_sha src_epoch=""
+  src_sha=$(sha256sum "$flash_img" | awk '{print $1}')
+  orig_src_sha=$(sha256sum "$img" | awk '{print $1}')
+  [ -f "$MODDIR/boot_img.epoch" ] && src_epoch=$(tr -dc '0-9' < "$MODDIR/boot_img.epoch")
+  dst_sha=$(dd if="$REC_DEV" bs=4096 count=$(( (size + 4095) / 4096 )) 2>/dev/null | head -c "$size" | sha256sum | awk '{print $1}')
+  head_sha=$(rec_head_sha "$flash_img")
+  rm -f "$patched_tmp"
+  [ "$src_sha" = "$dst_sha" ] || die "Readback SHA-256 mismatch ($src_sha != $dst_sha)"
+  rec_state_set "${REC_NAME}_flashed_sha" "$src_sha"
+  rec_state_set "${REC_NAME}_flashed_src_sha" "$orig_src_sha"
+  rec_state_set "${REC_NAME}_flashed_head_sha" "$head_sha"
+  rec_state_set "${REC_NAME}_flashed_epoch" "${src_epoch:-unknown}"
+  rec_state_set "${REC_NAME}_flashed_cmdline" "$eff"
+  sync
+  echo "$REC_NAME flashed and verified (SHA-256: $src_sha)."
+  echo "Safety: Rebooting or panicking from iOS automatically returns to Android."
+  echo "boot_a and boot_b were NOT touched."
+}
+
+cmd_restore_recovery() {
+  resolve_recovery
+  [ -s "$REC_BAK" ] || die "No stock recovery backup found at $REC_BAK."
+  local bak_sz exp_sha dst_sha
+  bak_sz=$(wc -c < "$REC_BAK" | tr -d ' ')
+  [ "$bak_sz" -eq "$REC_BYTES" ] || die "Stock backup size mismatch ($bak_sz != $REC_BYTES). Refusing to restore."
+  if [ -s "$REC_BAK_SHA" ]; then
+    exp_sha=$(cat "$REC_BAK_SHA" | tr -d ' \r\n')
+    local bak_sha
+    bak_sha=$(sha256sum "$REC_BAK" | awk '{print $1}')
+    [ "$bak_sha" = "$exp_sha" ] || die "Backup file checksum mismatch ($bak_sha != $exp_sha). Refusing to restore."
+  else
+    exp_sha=$(sha256sum "$REC_BAK" | awk '{print $1}')
+  fi
+  echo "Restoring stock $REC_NAME ($REC_REAL, $REC_BYTES bytes) from $REC_BAK..."
+  dd if="$REC_BAK" of="$REC_DEV" bs=1048576 conv=fsync || die "Restore dd to $REC_NAME failed"
+  sync
+  dst_sha=$(sha256sum "$REC_DEV" | awk '{print $1}')
+  [ "$dst_sha" = "$exp_sha" ] || die "Restored $REC_NAME SHA-256 mismatch ($dst_sha != $exp_sha)"
+  rec_state_set "${REC_NAME}_flashed_sha" ""
+  rec_state_set "${REC_NAME}_flashed_src_sha" ""
+  rec_state_set "${REC_NAME}_flashed_head_sha" ""
+  rec_state_set "${REC_NAME}_flashed_epoch" ""
+  rec_state_set "${REC_NAME}_flashed_cmdline" ""
+  echo "Stock $REC_NAME restored and verified (SHA-256: $dst_sha)."
+}
+
+cmd_restore_boot_b() {
+  local bak="$BACKUP_DIR/boot_b.orig.img"
+  check_slot_a
+  [ -s "$bak" ] || die "No legacy boot_b backup found at $bak."
+  [ -e "$BOOT_B_DEV" ] || die "boot_b block device not found."
+  local part_bytes bak_sz bak_sha dst_sha
+  part_bytes=$(blockdev --getsize64 "$BOOT_B_DEV" 2>/dev/null || echo 201326592)
+  bak_sz=$(wc -c < "$bak" | tr -d ' ')
+  [ "$bak_sz" -eq "$part_bytes" ] || die "boot_b backup size mismatch ($bak_sz != $part_bytes)."
+  bak_sha=$(sha256sum "$bak" | awk '{print $1}')
+  echo "Restoring original boot_b ($part_bytes bytes) from $bak..."
+  dd if="$bak" of="$BOOT_B_DEV" bs=1048576 conv=fsync || die "Restore dd to boot_b failed"
+  sync
+  dst_sha=$(sha256sum "$BOOT_B_DEV" | awk '{print $1}')
+  [ "$dst_sha" = "$bak_sha" ] || die "Restored boot_b SHA-256 mismatch ($dst_sha != $bak_sha)"
+  echo "Original boot_b restored and verified (SHA-256: $dst_sha)."
+}
+
+cmd_boot_ios() {
+  resolve_recovery
+  local st magic mode
+  st=$("$GSI_TOOL" status 2>&1 || true)
+  echo "$st" | grep -q "installed" || die "DSU is not installed. Run Install DSU first."
+  if echo "$st" | grep -q "enabled"; then
+    "$GSI_TOOL" disable >/dev/null 2>&1 || true
+  fi
+  magic=$(dd if="$REC_DEV" bs=8 count=1 2>/dev/null)
+  [ "$magic" = "ANDROID!" ] || die "$REC_NAME does not contain a valid ANDROID! image."
+  mode=$(detect_recovery_mode)
+  [ "$mode" = "hakios" ] || die "$REC_NAME does not currently contain a flashed HackiOS image (state=$mode). Run 'Flash iOS 27' first."
+  img_has_misc_bcb "$REC_DEV" || die "REFUSED: $REC_NAME failed boot-safety verification. Flash an updated image first."
+
+  if [ "$(check_boot_b_legacy)" = "yes" ]; then
+    echo "WARNING: boot_b appears to hold legacy HackiOS. Running 'fastboot set_active b' would boot legacy HackiOS, not stock Android."
+  fi
+
+  resolve_boot_img
+  if [ -n "$BOOT_IMG" ] && [ -f "$BOOT_IMG" ]; then
+    local fl_src_sha cur_src_sha
+    fl_src_sha=$(rec_state_get "${REC_NAME}_flashed_src_sha")
+    cur_src_sha=$(sha256sum "$BOOT_IMG" | awk '{print $1}')
+    if [ -z "$fl_src_sha" ] || [ "$cur_src_sha" != "$fl_src_sha" ]; then
+      echo "WARNING: $REC_NAME holds a different/older image than the bundled module ($BOOT_IMG). Run 'Flash iOS 27' first to apply the update!"
+    fi
+  fi
+
+  local base_cmd="" eff_cmd="" fl_cmd=""
+  if [ -f "$CMDLINE_CONF" ]; then
+    base_cmd=$(cat "$CMDLINE_CONF" 2>/dev/null || true)
+  fi
+  [ -n "$base_cmd" ] || base_cmd=$(extract_img_cmdline "$BOOT_IMG" 2>/dev/null || true)
+  [ -n "$base_cmd" ] || base_cmd="$DEFAULT_CMDLINE"
+  eff_cmd=$(apply_persist "$base_cmd")
+  fl_cmd=$(normalize_cmdline "$(rec_state_get "${REC_NAME}_flashed_cmdline")")
+  if [ -z "$fl_cmd" ] || [ "$fl_cmd" != "$eff_cmd" ]; then
+    echo "WARNING: Boot arguments in $REC_NAME do not match the current configuration. Run 'Flash iOS 27' first to apply them!"
+  fi
+
+  local have
+  have=$(conf_get installed_userdata_mb)
+  if [ "$(persist_get)" = 1 ] && [ "${have:-0}" -lt 128 ]; then
+    echo "WARNING: persistence is ON but the DSU was installed without room for it. Run Install / Update System again."
+  fi
+
+  echo "Rebooting into $REC_NAME (HackiOS 27) — NO slot switch, NO PC needed!"
+  echo "Safety: Rebooting or panicking from iOS automatically returns to Android."
+  sync
+  svc power reboot recovery 2>/dev/null || reboot recovery
+}
+
+cmd_read_log() {
+  local ts out
+  ts=$(date +%Y%m%d-%H%M%S)
+  out="${1:-${LOG_OUT:-$LOG_DIR/garnet-ios27-dualboot-log-$ts.txt}}"
+  local meta=""
+  for f in /metadata/gsi/dsu/*/lp_metadata; do
+    [ -f "$f" ] && { meta="$f"; break; }
+  done
+  [ -n "$meta" ] || die "No DSU lp_metadata found under /metadata/gsi/dsu/"
+  [ -e "$USERDATA_DEV" ] || die "userdata block device not found: $USERDATA_DEV"
+
+  local extents
+  extents=$(od -An -v -tu1 "$meta" | awk '
+    function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+    function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+    { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+    END {
+      if (n < 4352 || u32(0) != 1634485351 || u32(4096) != 1095520304) exit 1
+      hs = u32(4104); t = 4096 + hs
+      po = u32(4176); pn = u32(4180); ps = u32(4184)
+      eo = u32(4188); en = u32(4192); es = u32(4196)
+      for (i = 0; i < pn; i++) {
+        e = t + po + i * ps
+        name = ""
+        for (k = 0; k < 36; k++) {
+          c = b[e + k]
+          if (c == 0) break
+          name = name sprintf("%c", c)
+        }
+        if (name == "userdata_gsi") {
+          first = u32(e + 40); cnt = u32(e + 44)
+          for (x = 0; x < cnt; x++) {
+            ex = t + eo + (first + x) * es
+            if (u32(ex + 8) == 0) printf "%d %d\n", u64(ex + 12), u64(ex)
+          }
+          exit 0
+        }
+      }
+      exit 2
+    }') || die "Failed to parse userdata_gsi extents from $meta"
+
+  : > "$out.raw" || die "Cannot write $out.raw"
+  local old_ifs="$IFS" left=0
+  IFS='
+'
+  # userdata_gsi of 128 MiB or more: the log is its first 64 MiB, the rest is iOS /private/var
+  for line in $extents; do
+    left=$((left + ${line##* } / 8))
+  done
+  [ "$left" -ge 32768 ] && left=16384
+  for line in $extents; do
+    local sec cnt skip_blk cnt_blk n
+    sec=${line%% *}
+    cnt=${line##* }
+    skip_blk=$((sec / 8))
+    cnt_blk=$((cnt / 8))
+    while [ "$cnt_blk" -gt 0 ] && [ "$left" -gt 0 ]; do
+      n=256
+      [ "$n" -gt "$cnt_blk" ] && n=$cnt_blk
+      [ "$n" -gt "$left" ] && n=$left
+      dd if="$USERDATA_DEV" bs=4096 skip="$skip_blk" count="$n" of="$out.chunk" 2>/dev/null
+      cat "$out.chunk" >> "$out.raw"
+      skip_blk=$((skip_blk + n))
+      cnt_blk=$((cnt_blk - n))
+      left=$((left - n))
+      # an all-zero last block: the log ended in this chunk
+      [ "$(tail -c 4096 "$out.chunk" | tr -d '\0' | wc -c)" -eq 0 ] && left=0
+    done
+  done
+  rm -f "$out.chunk"
+  IFS="$old_ifs"
+
+  # Extract ASCII log up to the trailing >=64-NUL padding (preserving log across embedded NULs in binary tails).
+  tr '\0' '\034' < "$out.raw" | awk '
+    BEGIN { for (i = 0; i < 64; i++) z = z "\034" }
+    {
+      idx = index($0, z)
+      if (idx > 0) {
+        s = substr($0, 1, idx - 1)
+        gsub(/\034/, "", s)
+        printf "%s", s
+        exit
+      }
+      gsub(/\034/, "")
+      print
+    }' | tr -cd '\t\n\r -~' > "$out.tmp"
+  rm -f "$out.raw"
+  mv -f "$out.tmp" "$out" || die "Failed to write $out"
+  if [ ! -s "$out" ]; then
+    echo "userdata_gsi log is currently empty (no iOS dual-boot log written yet)."
+    return 0
+  fi
+  local sz kib tl_us uptime_s dur=""
+  sz=$(wc -c < "$out" | tr -d ' ')
+  kib=$(awk -v s="$sz" 'BEGIN { printf "%.1f", s / 1024 }')
+  tl_us=$(grep -oE 'tl: b at [0-9]+' "$out" | tail -n 1 | awk '{print $4}' || true)
+  if [ -n "$tl_us" ]; then
+    dur=$(awk -v us="$tl_us" 'BEGIN { printf "%.2fs", us / 1000000 }')
+  else
+    uptime_s=$(grep -oE '^\[ *[0-9]+\.[0-9]+\]:' "$out" | tail -n 1 | tr -cd '0-9.' || true)
+    [ -n "$uptime_s" ] && dur="${uptime_s}s"
+  fi
+  echo "Saved log: $out"
+  echo "Size: $sz bytes ($kib KiB)"
+  [ -n "$dur" ] && echo "Boot duration: $dur"
+}
+
+is_task_running() {
+  [ -f "$TASK_RC" ] && { rm -f "$TASK_PID"; return 1; }
+  [ -f "$TASK_PID" ] || return 1
+  local pid cmdline
+  pid=$(cat "$TASK_PID" 2>/dev/null || true)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { rm -f "$TASK_PID"; return 1; }
+  if [ -r "/proc/$pid/cmdline" ]; then
+    cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    case "$cmdline" in
+      *hakios-dualboot*|*sh*) ;;
+      *) rm -f "$TASK_PID"; return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+cmd_start_bg() {
+  local sub="${1:-}"
+  case "$sub" in
+    install-dsu|wipe-dsu|backup-recovery|flash-recovery|restore-recovery|restore-boot-b|boot-ios|read-log|save-log) ;;
+    *) die "Unsupported background command: $sub" ;;
+  esac
+  if is_task_running; then
+    die "Another task ($(cat "$TASK_CMD" 2>/dev/null || echo unknown)) is already running."
+  fi
+  mkdir -p "$BACKUP_DIR"
+  rm -f "$TASK_RC" "$TASK_PID"
+  echo "$sub" > "$TASK_CMD"
+  : > "$TASK_LOG"
+  (
+    "$0" "$sub" >"$TASK_LOG" 2>&1
+    echo $? > "$TASK_RC"
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$TASK_PID"
+  echo "started=$sub pid=$!"
+}
+
+cmd_poll_bg() {
+  local state="idle" rc="" cmd="" pct=""
+  [ -f "$TASK_CMD" ] && cmd=$(cat "$TASK_CMD" 2>/dev/null || true)
+  if [ -f "$TASK_RC" ]; then
+    rc=$(cat "$TASK_RC" 2>/dev/null || true)
+    state="done"
+  elif is_task_running; then
+    state="running"
+  fi
+  if [ -f "$TASK_LOG" ]; then
+    pct=$(tr '\r' '\n' < "$TASK_LOG" | grep -oE '[0-9]{1,3}%' | tail -n 1 || true)
+  fi
+  echo "state=$state"
+  echo "cmd=$cmd"
+  echo "rc=$rc"
+  echo "pct=$pct"
+  echo "---LOG---"
+  if [ -f "$TASK_LOG" ]; then
+    tr '\r' '\n' < "$TASK_LOG" | tail -c 32768
+  fi
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  install-dsu) cmd_install_dsu "${2:-}" ;;
+  wipe-dsu) cmd_wipe_dsu ;;
+  backup-recovery) cmd_backup_recovery "${2:-}" ;;
+  flash-recovery) cmd_flash_recovery "${2:-}" ;;
+  restore-recovery) cmd_restore_recovery ;;
+  restore-boot-b) cmd_restore_boot_b ;;
+  boot-ios) cmd_boot_ios ;;
+  check-bcb) cmd_check_bcb "${2:-}" ;;
+  read-log|save-log) cmd_read_log "${2:-}" ;;
+  get-persist) cmd_get_persist ;;
+  set-persist) cmd_set_persist "${2:-}" "${3:-}" ;;
+  set-engine) cmd_set_engine "${2:-}" ;;
+  get-cmdline) cmd_get_cmdline ;;
+  set-cmdline) cmd_set_cmdline "${2:-}" ;;
+  reset-cmdline) cmd_reset_cmdline ;;
+  patch-img) cmd_patch_img "${2:-}" "${3:-}" "${4:-}" ;;
+  start-bg) cmd_start_bg "${2:-}" ;;
+  poll-bg) cmd_poll_bg ;;
+  *)
+    echo "Usage: hakios-dualboot {status|install-dsu|wipe-dsu|backup-recovery [--force]|flash-recovery|restore-recovery|restore-boot-b|boot-ios|check-bcb [img]|save-log|read-log|get-persist|set-persist|set-engine|get-cmdline|set-cmdline|reset-cmdline|patch-img|start-bg|poll-bg}"
+    exit 1
+    ;;
+esac

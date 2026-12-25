@@ -1,0 +1,339 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1724,7 +1724,19 @@
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+ #endif
+ 			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
+-			if (error || srfmp->vp->v_mount != preboot_vp->v_mount) {
++			/*
++			 * (hakios) Or a volume of its own mounted on a directory right inside it: Darwin
++			 * grafts each cryptex image into the Preboot volume (graftdmg), so its files are
++			 * that volume's; this port mounts the image there as it is (bsd/miscfs/apfs), a
++			 * mount of its own whose covered directory is Preboot's Cryptexes/<name>.
++			 */
++			if (error == 0 && srfmp->vp->v_mount != preboot_vp->v_mount &&
++			    srfmp->vp->v_mount != NULL && srfmp->vp->v_mount->mnt_vnodecovered != NULLVP &&
++			    srfmp->vp->v_mount->mnt_vnodecovered->v_mount == preboot_vp->v_mount &&
++			    srfmp->vp->v_mount->mnt_vnodecovered->v_parent == preboot_vp) {
++				(void)vnode_put(preboot_vp);
++				preboot_vp = NULL;
++			} else if (error || srfmp->vp->v_mount != preboot_vp->v_mount) {
+ 				SHARED_REGION_TRACE_ERROR(
+ 					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 					"not on process' root volume nor preboot volume\n",
+@@ -3364,6 +3376,10 @@
+ extern uint32_t vm_page_pages;
+ SYSCTL_UINT(_vm, OID_AUTO, pages, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_pages, 0, "");
+ 
++/* Pages inside the managed span that are not usable memory (ranges the loader excluded); vm.pages leaves them out. */
++extern uint32_t vm_page_excluded_pages;
++SYSCTL_UINT(_vm, OID_AUTO, pages_excluded, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_excluded_pages, 0, "");
++
+ extern uint32_t vm_page_busy_absent_skipped;
+ SYSCTL_UINT(_vm, OID_AUTO, page_busy_absent_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_busy_absent_skipped, 0, "");
+ 
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,13 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
+-#define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++/*
++ * hakios: 7 GiB and not 6. Darwin 27's dyld shared cache ends at 0x30794C000 and slides by up to 0x20000000
++ * (cache header: max slide 512 MiB): at most 0x32794C000, beyond 6 GiB from the base, and dyld's
++ * "syscall to map cache into shared region failed" (KERN_INVALID_ADDRESS) left nothing to run.
++ * A multiple of the 32 MiB a twig table nests on 16 KiB pages.
++ */
++#define SHARED_REGION_SIZE_ARM64                0x1C0000000ULL
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -63,8 +63,18 @@
+ #if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
+ #include <arm/misc_protos.h>
++#elif defined(__arm64__)
++#include <ptrauth.h>            /* (ptrauth_key: a core without pointer authentication runs arm64e code too) */
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
++/*
++ * The arm64e fixup formats: with pointer authentication, and on a core without it (arm64) too, where
++ * an authenticated pointer is written unsigned (see bsd/dev/arm/kern_machdep.c).
++ */
++#if defined(HAS_APPLE_PAC) || defined(__arm64__)
++#define DYLD_PAGER_ARM64E_FIXUPS 1
++#endif
++
+ 
+ /* For speculation macros */
+ #if __arm64__
+@@ -557,7 +567,7 @@ fixupPage32(
+ 	return KERN_SUCCESS;
+ }
+ 
+-#if defined(HAS_APPLE_PAC)
++#if DYLD_PAGER_ARM64E_FIXUPS
+ /*
+  * Sign a pointer needed for fixups.
+  */
+@@ -576,6 +586,17 @@ signPointer(
+ 		*signedAddr = 0;
+ 		return KERN_SUCCESS;
+ 	}
++#if !defined(HAS_APPLE_PAC)
++	(void)loc;
++	(void)addrDiv;
++	(void)diversity;
++	(void)pager;
++	if (key > ptrauth_key_asdb) {
++		return KERN_FAILURE;
++	}
++	*signedAddr = unsignedAddr;     /* hakios: no pointer authentication, nothing is signed */
++	return KERN_SUCCESS;
++#else /* !defined(HAS_APPLE_PAC) */
+ 
+ 	uint64_t extendedDiscriminator = diversity;
+ 	if (addrDiv) {
+@@ -585,7 +606,14 @@ signPointer(
+ 	switch (key) {
+ 	case ptrauth_key_asia:
+ 	case ptrauth_key_asda:
+-		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
++		/*
++		 * dyld_a_key == 0 is the default shared region (launchd).  On Apple that means the
++		 * process-independent default key and the pointer is left as-is; the standard-PAC
++		 * backend instead derives a real key from the jop value (0 included) and the process
++		 * authenticates with it, so we must sign for key 0 too (same as the shared-region
++		 * pager -- vm_shared_region.c; docs/ARM64E.md milestone 3).
++		 */
++		if (arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+@@ -601,6 +629,7 @@ signPointer(
+ 		return KERN_FAILURE;
+ 	}
+ 	return KERN_SUCCESS;
++#endif /* !defined(HAS_APPLE_PAC) */
+ }
+ 
+ /*
+@@ -813,7 +842,7 @@ fixupCachePageAuth64(
+ 	} while (valid_chain);
+ 	return KERN_SUCCESS;
+ }
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* DYLD_PAGER_ARM64E_FIXUPS */
+ 
+ 
+ /*
+@@ -922,7 +951,7 @@ fixup_page(
+ 	 * Route to the appropriate fixup routine
+ 	 */
+ 	switch (hdr->mwli_pointer_format) {
+-#if defined(HAS_APPLE_PAC)
++#if DYLD_PAGER_ARM64E_FIXUPS
+ 	case DYLD_CHAINED_PTR_ARM64E:
+ 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
+ 		break;
+@@ -933,7 +962,7 @@ fixup_page(
+ 	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
+ 		fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
+ 		break;
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* DYLD_PAGER_ARM64E_FIXUPS */
+ 	case DYLD_CHAINED_PTR_64:
+ 		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
+ 		break;
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3331,7 +3331,7 @@ vm_shared_region_slide_page_v3(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3550,7 +3553,7 @@ vm_shared_region_slide_page_v5(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -263,6 +263,7 @@
+ vm_offset_t virtual_space_start;
+ vm_offset_t virtual_space_end;
+ uint32_t        vm_page_pages;
++uint32_t        vm_page_excluded_pages; /* entries of the page array that stand for excluded memory, never pages */
+ 
+ /*
+  *	The vm_page_lookup() routine, which provides for fast
+@@ -2769,6 +2770,18 @@
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
++#ifdef PMAP_HAS_EXCLUDED_PAGES
++		if (pmap_page_is_excluded(phys_page)) {
++			/*
++			 * Not memory: the entry only keeps the array linear. The error mark
++			 * keeps the page out of the free list (see the release loop below);
++			 * it stays busy and on no queue for good, and is never touched.
++			 */
++			vm_page_get(i)->vmp_error = true;
++			++vm_page_excluded_pages;
++			continue;
++		}
++#endif /* PMAP_HAS_EXCLUDED_PAGES */
+ 		if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
+@@ -2777,10 +2790,16 @@
+ 		}
+ 	}
+ 
+-	vm_page_pages = vm_pages_count; /* used to report to user space */
++	vm_page_pages = vm_pages_count - vm_page_excluded_pages; /* used to report to user space */
+ 
+ 	if (!vm_himemory_mode) {
+-		for (uint32_t i = npages; i-- > 0;) {
++		/*
++		 * Only the entries initialized above stand for pages. npages is an
++		 * estimate made before the array was stolen and can exceed their number;
++		 * the entries past vm_pages_count are uninitialized and would stand for
++		 * page numbers at and above avail_end.
++		 */
++		for (uint32_t i = vm_pages_count; i-- > 0;) {
+ 			/* skip retired pages */
+ 			if (!VMP_ERROR_GET(vm_page_get(i))) {
+ 				vm_page_release_startup(vm_page_get(i));
+@@ -2793,6 +2812,8 @@
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+ 	printf("pmap_startup() init/release time: %lld microsec\n",
+ 	    (now_ns - start_ns) / NSEC_PER_USEC);
++	printf("pmap_startup() %u page entries, %u of them excluded memory, %u unused\n",
++	    vm_pages_count, vm_page_excluded_pages, npages - vm_pages_count);
+ #if XNU_VM_HAS_DELAYED_PAGES
+ 	printf("pmap_startup() delayed init/release of %d pages\n",
+ 	    vm_delayed_count);
+@@ -4199,7 +4220,12 @@
+ 
+ #if DEBUG
+ 	if ((phys_page != vm_page_fictitious_addr) && (phys_page != vm_page_guard_addr)) {
++#ifdef PMAP_HAS_EXCLUDED_PAGES
++		/* The page of an excluded range has an entry in the page array and is not memory. */
++		if (!pmap_valid_page(phys_page) && !pmap_page_is_excluded(phys_page)) {
++#else /* PMAP_HAS_EXCLUDED_PAGES */
+ 		if (!(pmap_valid_page(phys_page))) {
++#endif /* PMAP_HAS_EXCLUDED_PAGES */
+ 			panic("vm_page_init: non-DRAM phys_page 0x%x", phys_page);
+ 		}
+ 	}
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -865,6 +865,15 @@ vm_compressor_set_size(void)
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
+ 	}
++	/*
++	 * hakios (popsicle, 2026-11-26): at most 8 GB of the kernel's address space for the compressor.
++	 * Its claim comes out of the same 64 GB as the kmem DATA ranges (every ramfs page of /private/var
++	 * and every GPU buffer: full = SIGBUS everywhere); with larger RAM windows it would take GBs more
++	 * of them. c_segment_pages_compressed_limit is still raised to max_mem below.
++	 */
++	if (compressor_pool_size > (8ULL << 30)) {
++		compressor_pool_size = 8ULL << 30;
++	}
+ 
+ #if XNU_TARGET_OS_WATCH
+ 	compressor_pool_multiplier = 2;
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -121,6 +121,8 @@
+ static SECURITY_READ_ONLY_LATE(struct mach_vm_range) kmem_ranges[KMEM_RANGE_COUNT - 1];
+ static struct vm_guard_object_slab kmem_slabs[KMEM_RANGE_ID_MAX][KMEM_DIRECTION_COUNT];
+ 
++/* Failed kmem_alloc_guard_internal() calls since boot. */
++uint32_t kmem_alloc_failures;
+ __startup_data static vm_map_size_t data_range_size;
+ __startup_data static vm_map_size_t shared_data_range_size;
+ __startup_data static vm_map_size_t ptr_range_size;
+@@ -1149,6 +1151,25 @@
+ 	if (flags & KMA_NOFAIL) {
+ 		__kmem_failed_panic(map, size, flags, kmr.kmr_return, "alloc");
+ 	}
++	/* A failed allocation: what was asked and what the VM had, for the caller's log (the first 32, then every 256th). */
++	{
++		const uint32_t nth = os_atomic_inc(&kmem_alloc_failures, relaxed);
++
++		if (nth <= 32 || (nth & 255) == 0) {
++			printf("kmem_alloc: failure %u: size 0x%lx flags 0x%x result %d map %s, free %u reserved %u wired %u\n",
++			    nth, (unsigned long)size, (unsigned)flags, kmr.kmr_return,
++			    map == kernel_map ? "kernel" : "other",
++			    vm_page_free_count, vm_page_free_reserved, vm_page_wire_count);
++			/* The kernel map and its ranges, for a failure of address space (KERN_NO_SPACE). */
++			printf("kmem_alloc: kernel map %p - %p, 0x%llx bytes mapped\n",
++			    (void *)vm_map_min(kernel_map), (void *)vm_map_max(kernel_map),
++			    (unsigned long long)kernel_map->size);
++			for (uint32_t id = 0; id < KMEM_RANGE_COUNT - 1; id++) {
++				printf("kmem_alloc: range %u: %p - %p\n", id + 1,
++				    (void *)kmem_ranges[id].min_address, (void *)kmem_ranges[id].max_address);
++			}
++		}
++	}
+ 	if (guard_left) {
+ 		guard_left->vmp_snext = wired_page_list;
+ 		wired_page_list = guard_left;
+@@ -3134,6 +3155,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 		.kc_size  = shared_data_range_size,
+ 		.kc_flags = KC_NO_ENTRY,
+ 	};
++
++	/* hakios (popsicle, 2026-11-26): the layout once in the log (a full DATA range = SIGBUS everywhere) */
++	printf("hakios: kmem: %llu MB of address space, %llu MB claimed before ptr/data, ptr %llu MB, data %llu + %llu MB\n",
++	    (unsigned long long)(mach_vm_range_size(&km_range) >> 20), (unsigned long long)(total_claims >> 20),
++	    (unsigned long long)(ptr_range_size >> 20), (unsigned long long)(data_range_size >> 20),
++	    (unsigned long long)(shared_data_range_size >> 20));
++	for (uint32_t i = 0; i < kmem_claim_count; i++) {
++		printf("hakios: kmem: claim %s %llu MB\n", kmem_claims[i].kc_name,
++		    (unsigned long long)(kmem_claims[i].kc_size >> 20));
++	}
+ }
+ 
+ __startup_func
