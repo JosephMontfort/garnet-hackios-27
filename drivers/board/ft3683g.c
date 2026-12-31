@@ -32,6 +32,7 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
 static bool leaving, busy, in_transfer;
+static bool goodix_mode;
 
 #define HAKIOS_MMIO_SYNC
 #include "kernel.h"
@@ -88,6 +89,97 @@ ft_sleep_ms(uint32_t ms)
 
 static vm_offset_t vddio_reader;        /* the observer channel of PM6150L GPIO3: its status read again by the health log */
 
+/* ---- Goodix VDDIO host-testable ----
+ * PMIC GPIO output status is not a voltage measurement. Linux's SPMI GPIO
+ * driver samples RT_STS only for input-enabled pins; output-only pins use
+ * their configured level. Verify the actual GPIO control registers instead.
+ * Preserve the board's existing VIN selection, and select the register
+ * layout using the peripheral subtype rather than mixing LV/MV and legacy.
+ */
+static bool
+goodix_vddio_configured(const uint8_t cfg[7], bool lv_mv)
+{
+	if (!(cfg[6] & 0x80) || (cfg[5] & 0x30) || !(cfg[5] & 0x03))
+		return false;
+	return lv_mv ? (cfg[0] & 0x03) == 1 && (cfg[4] & 0x8f) == 0x80 :
+	       (cfg[0] & 0x7f) == 0x11;
+}
+
+static bool
+goodix_enable_vddio(vm_offset_t wch, vm_offset_t rch)
+{
+	uint8_t id[2] = { 0 }, before[7] = { 0 }, after[7] = { 0 }, status = 0;
+	const char *err;
+	bool lv_mv;
+	unsigned failed_reg = 0;
+
+	hakios_spmi_lock();
+	err = hakios_spmi_read(rch, 0x04, id, 2);
+	if (!err)
+		err = hakios_spmi_read(rch, 0x40, before, 7);
+	hakios_spmi_unlock();
+	if (err) {
+		printf("garnet-goodix: VDDIO GPIO identification/config read failed: %s\n", err);
+		return false;
+	}
+	if (id[0] != 0x10) {
+		printf("garnet-goodix: VDDIO unexpected peripheral type %#x subtype %#x\n", id[0], id[1]);
+		return false;
+	}
+	switch (id[1]) {
+	case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+		lv_mv = true;
+		break;
+	case 0x01: case 0x05: case 0x09: case 0x0d:
+		lv_mv = false;
+		break;
+	default:
+		printf("garnet-goodix: VDDIO unsupported GPIO subtype %#x\n", id[1]);
+		return false;
+	}
+	printf("garnet-goodix: VDDIO before: type=%#x subtype=%#x mode=%#x vin=%#x pull=%#x in=%#x src=%#x drive=%#x en=%#x\n",
+	    id[0], id[1], before[0], before[1], before[2], before[3], before[4], before[5], before[6]);
+
+	/* Do not disturb an already configured, high push-pull output. */
+	if (!goodix_vddio_configured(before, lv_mv)) {
+		const uint8_t regs[] = { 0x42, 0x45, 0x44, 0x40, 0x46 };
+		const uint8_t vals[] = { 0x05, 0x03, 0x80, lv_mv ? 0x01 : 0x11, 0x80 };
+		hakios_spmi_lock();
+		for (unsigned i = 0; i < sizeof(regs); i++) {
+			if (!lv_mv && regs[i] == 0x44)
+				continue; /* legacy uses MODE_CTL, not LV/MV OUT_SOURCE */
+			err = hakios_spmi_write(wch, regs[i], vals[i]);
+			if (err) {
+				failed_reg = regs[i];
+				break;
+			}
+		}
+		hakios_spmi_unlock();
+		if (err) {
+			printf("garnet-goodix: VDDIO write reg %#x failed: %s\n", failed_reg, err);
+			return false;
+		}
+	}
+	ft_sleep_ms(10);
+	hakios_spmi_lock();
+	err = hakios_spmi_read(rch, 0x40, after, 7);
+	const char *status_err = hakios_spmi_read(rch, 0x10, &status, 1);
+	hakios_spmi_unlock();
+	if (err) {
+		printf("garnet-goodix: VDDIO control readback failed: %s\n", err);
+		return false;
+	}
+	const bool configured = goodix_vddio_configured(after, lv_mv) &&
+	    after[1] == before[1];
+	printf("garnet-goodix: VDDIO after: mode=%#x vin=%#x pull=%#x in=%#x src=%#x drive=%#x en=%#x RT_STS=%#x%s, configured=%s\n",
+	    after[0], after[1], after[2], after[3], after[4], after[5], after[6],
+	    status, status_err ? " (read failed)" : "", configured ? "HIGH" : "INVALID");
+	/* A configured high output is not proof of the physical 1.8 V rail;
+	 * the subsequent checksummed SPI version probe must confirm communication. */
+	return configured;
+}
+/* ---- end of Goodix VDDIO host-testable ---- */
+
 static bool
 enable_touch_vddio(void)
 {
@@ -122,6 +214,9 @@ enable_touch_vddio(void)
 		return false;
 	}
 	vddio_reader = rch;
+
+	if (goodix_mode)
+		return goodix_enable_vddio(wch, rch);
 
 	hakios_spmi_lock();
 	(void)hakios_spmi_write(wch, 0x40, 0x11); /* MODE: digital output, out_val=1 */
@@ -168,7 +263,9 @@ static bool analog_voted;
 static bool
 supplies_on(void)
 {
-	(void)enable_touch_vddio();
+	if (!enable_touch_vddio() && goodix_mode) {
+		return false;
+	}
 
 	const char *aname = WIRED->analog_supply;
 	if (!aname || !aname[0]) {
@@ -948,6 +1045,179 @@ bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 
 static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
 
+/* ---- Garnet Goodix Berlin-D (experimental, selected by touch_goodix=1) ----
+ * Reuses the Garnet bus/power setup above and the Berlin protocol in goodix.c.
+ * No firmware/config upload, no FocalTech commands in this mode.
+ * Wire format cross-checked against goodix/goodix_ts_berlin's brl driver.
+ */
+#define GARNET_GDX_VERSION      0x10014u
+#define GARNET_GDX_IC_INFO      0x10070u
+#define GARNET_GDX_MAX_READ     (FT_GPI_BUF_MAX - 8u)
+#define GARNET_GDX_MAX_POINTS   10u
+#define GARNET_GDX_REPORT_SIZE  (8u + 8u * GARNET_GDX_MAX_POINTS + 2u)
+
+static uint32_t gdx_touch_addr, gdx_max_x, gdx_max_y;
+static uint64_t gdx_last_report;
+static uint8_t gdx_tx[FT_GPI_BUF_MAX], gdx_rx[FT_GPI_BUF_MAX];
+
+static uint16_t
+gdx_le16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | p[1] << 8);
+}
+
+static uint32_t
+gdx_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+	    (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static bool
+gdx_checksum(const uint8_t *data, uint32_t len)
+{
+	uint32_t sum = 0;
+	bool blank = true;
+	if (len < 2) {
+		return false;
+	}
+	for (uint32_t i = 0; i < len - 2; i++) {
+		sum += data[i];
+		blank &= data[i] == 0 || data[i] == 0xff;
+	}
+	return !blank && (uint16_t)sum == gdx_le16(data + len - 2);
+}
+
+static bool
+gdx_read(uint32_t addr, uint8_t *data, uint32_t len)
+{
+	if (!len || len > GARNET_GDX_MAX_READ) {
+		return false;
+	}
+	gdx_tx[0] = 0xf1;
+	gdx_tx[1] = (uint8_t)(addr >> 24);
+	gdx_tx[2] = (uint8_t)(addr >> 16);
+	gdx_tx[3] = (uint8_t)(addr >> 8);
+	gdx_tx[4] = (uint8_t)addr;
+	gdx_tx[5] = gdx_tx[6] = gdx_tx[7] = 0xff;
+	memset(gdx_tx + 8, 0, len);
+	if (!spi_transfer(gdx_tx, gdx_rx, len + 8)) {
+		return false;
+	}
+	memcpy(data, gdx_rx + 8, len);
+	return true;
+}
+
+/* The sole controller write in this mode: acknowledge a validated event. */
+static bool
+gdx_ack(void)
+{
+	uint8_t tx[6] = { 0xf0, (uint8_t)(gdx_touch_addr >> 24),
+	    (uint8_t)(gdx_touch_addr >> 16), (uint8_t)(gdx_touch_addr >> 8),
+	    (uint8_t)gdx_touch_addr, 0 };
+	return gdx_touch_addr && spi_transfer(tx, NULL, sizeof(tx));
+}
+
+struct garnet_gdx_info {
+	uint32_t touch_addr, max_x, max_y;
+};
+
+/* Parse v1 variable-length parameter lists or v2 tagged packages. Reject other
+ * report layouts. In particular do not acknowledge an address from a bad block. */
+static bool
+gdx_parse_info(const uint8_t *info, uint32_t len, struct garnet_gdx_info *out)
+{
+	uint32_t addr = 0, head = 0, point = 0, x = 0, y = 0;
+	uint32_t off;
+	if (len < 14 || len > GARNET_GDX_MAX_READ ||
+	    gdx_le16(info) != len || !gdx_checksum(info, len)) {
+		return false;
+	}
+	const uint32_t end = len - 2;
+	if (info[3] == 2) {
+		/* v2 compatible header: 10 bytes following the 2-byte block length. */
+		bool protocol_seen = false;
+		for (off = 12; off < end;) {
+			if (end - off < 4) {
+				return false;
+			}
+			uint32_t size = info[off];
+			uint32_t tag = gdx_le32(info + off) >> 20;
+			if (size < 4 || size > end - off) {
+				return false;
+			}
+			const uint8_t *p = info + off + 4;
+			if (tag == 160) {
+				if (protocol_seen || size < 23) {
+					return false;
+				}
+				protocol_seen = true;
+				addr = gdx_le32(p + 7);
+				head = gdx_le16(p + 11);
+				point = gdx_le16(p + 13);
+			} else if (tag == 230 && size >= 18) {
+				x = gdx_le16(p + 10);
+				y = gdx_le16(p + 12);
+			}
+			off += size;
+		}
+	} else {
+		off = 2 + 16 + 10 + 4;
+		for (uint32_t i = 0; i < 5; i++) {
+			if (off >= end || 1u + 2u * info[off] > end - off) {
+				return false;
+			}
+			off += 1u + 2u * info[off];
+		}
+		if (end - off < 52) {
+			return false;
+		}
+		addr = gdx_le32(info + off + 44);
+		head = gdx_le16(info + off + 48);
+		point = gdx_le16(info + off + 50);
+		/* Optional v1 'other' screen_max_{x,y}, as in goodix.c. */
+		if (end - off >= 142) {
+			x = gdx_le16(info + off + 138);
+			y = gdx_le16(info + off + 140);
+		}
+	}
+	if (!addr || addr > UINT32_MAX - GARNET_GDX_REPORT_SIZE ||
+	    head != 8 || point != 8) {
+		return false;
+	}
+	out->touch_addr = addr;
+	out->max_x = x;
+	out->max_y = y;
+	return true;
+}
+
+/* Validate all points before changing the contact state. The first experiment
+ * accepts finger-only frames; stylus/key reports have different semantics. */
+static bool
+gdx_parse_report(const uint8_t *r, uint32_t len, uint32_t *count)
+{
+	if (len < 8 || !(r[0] & 0x80) || (r[0] & 0x40) ||
+	    (r[3] & 0x10) || !gdx_checksum(r, 8)) {
+		return false;
+	}
+	uint32_t n = r[2] & 0xf, ids = 0;
+	if (n > GARNET_GDX_MAX_POINTS || len < 8 + n * 8 + 2 ||
+	    (n && !gdx_checksum(r + 8, n * 8 + 2))) {
+		return false;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		uint8_t type = r[8 + 8 * i] & 0xf;
+		uint32_t id = r[8 + 8 * i] >> 4;
+		if (type != 2 || id >= GARNET_GDX_MAX_POINTS || (ids & (1u << id))) {
+			return false;
+		}
+		ids |= 1u << id;
+	}
+	*count = n;
+	return true;
+}
+/* ---- end of host-testable Garnet Goodix protocol ---- */
+
 /* ---- FocalTech FT3683G protocol & PRAM firmware ------------------------------------------------ */
 
 #define FOCALTECH_READ_CTRL         0xa0
@@ -1252,6 +1522,107 @@ decode_report(const uint8_t *report)
 	}
 }
 
+/* Goodix runtime shares the Garnet contact queue and transport lifetime. */
+static bool
+gdx_probe(void)
+{
+	static uint8_t info[GARNET_GDX_MAX_READ];
+	uint8_t version[28];
+	struct garnet_gdx_info parsed;
+	gdx_touch_addr = 0;
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		if (gdx_read(GARNET_GDX_VERSION, version, sizeof(version)) &&
+		    gdx_checksum(version, sizeof(version))) {
+			printf("garnet-goodix: ROM %.6s patch %.8s sensor %u\n",
+			    (const char *)version, (const char *)version + 10, version[23]);
+			if (gdx_read(GARNET_GDX_IC_INFO, info, 2)) {
+				uint32_t len = gdx_le16(info);
+				if (len >= 14 && len <= sizeof(info) &&
+				    gdx_read(GARNET_GDX_IC_INFO, info, len) &&
+				    gdx_parse_info(info, len, &parsed)) {
+					gdx_touch_addr = parsed.touch_addr;
+					gdx_max_x = parsed.max_x > 1 ? parsed.max_x : WIRED->max_x;
+					gdx_max_y = parsed.max_y > 1 ? parsed.max_y : WIRED->max_y;
+					if (gdx_max_x < 2 || gdx_max_y < 2) {
+						gdx_touch_addr = 0;
+						return false;
+					}
+					gdx_last_report = now_us();
+					printf("garnet-goodix: ready info v%u len=%u report=%#x coords=%ux%u\n",
+					    info[3], len, gdx_touch_addr, gdx_max_x, gdx_max_y);
+					return true;
+				}
+				printf("garnet-goodix: unsupported/invalid IC info len=%u\n", len);
+			}
+		}
+		ft_sleep_ms(30);
+	}
+	printf("garnet-goodix: firmware/IC info probe failed; no firmware upload attempted\n");
+	return false;
+}
+
+static bool
+selected_touch_probe(void)
+{
+	return goodix_mode ? gdx_probe() : focaltech_probe();
+}
+
+static bool
+gdx_poll(uint32_t *count, bool *frame)
+{
+	static uint8_t r[GARNET_GDX_REPORT_SIZE];
+	static unsigned bad, requests;
+	*count = 0;
+	*frame = false;
+	bool ok = gdx_touch_addr && gdx_read(gdx_touch_addr, r, sizeof(r));
+	if (ok && r[0] != 0) {
+		if (!gdx_checksum(r, 8)) {
+			if (bad++ < 8) {
+				printf("garnet-goodix: bad event header %02x %02x %02x %02x\n",
+				    r[0], r[1], r[2], r[3]);
+			}
+			ok = false;
+		} else if (!gdx_ack()) {
+			ok = false;
+		} else if (r[0] & 0x40) {
+			if (requests++ < 8) {
+				printf("garnet-goodix: firmware request %#x (not serviced in this build)\n", r[2]);
+			}
+		} else if (r[0] & 0x80) {
+			if (!gdx_parse_report(r, sizeof(r), count)) {
+				if (bad++ < 8) {
+					printf("garnet-goodix: unsupported/bad touch frame\n");
+				}
+				ok = false;
+			} else {
+				*frame = true;
+				gdx_last_report = now_us();
+				for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+					contacts[i].seen = false;
+				}
+				for (uint32_t i = 0; i < *count; i++) {
+					const uint8_t *p = r + 8 + 8 * i;
+					contact_update(p[0] >> 4, FOCALTECH_EVENT_CONTACT,
+					    gdx_le16(p + 2), gdx_le16(p + 4), gdx_max_x, gdx_max_y);
+				}
+				for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+					if (contacts[i].down && !contacts[i].seen) {
+						contact_update(i, FOCALTECH_EVENT_UP, 0, 0, gdx_max_x, gdx_max_y);
+					}
+				}
+			}
+		}
+	}
+	if (now_us() - gdx_last_report >= 250000) {
+		for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+			if (contacts[i].down) {
+				contact_update(i, FOCALTECH_EVENT_UP, 0, 0, gdx_max_x, gdx_max_y);
+			}
+		}
+	}
+	return ok;
+}
+
 /* ---- bring-up & thread ------------------------------------------------------------------------- */
 
 static bool
@@ -1292,7 +1663,7 @@ bring_up_once(void)
 				gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_NONE, 4, true);
 				gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_NONE, 6, true);
 				spi_transfer = ft_gpi_transfer;
-				if (focaltech_probe()) {
+				if (selected_touch_probe()) {
 					using_gpi = true;
 					printf("ft3683g: ready on GPI DMA SPI (gpii=%u se=%u src=%uHz div=%u actual=%uHz)\n",
 					    ft_gpii, FT_GPI_SE_ID, se_source_hz, divider, divider ? se_source_hz / divider : 0);
@@ -1319,7 +1690,7 @@ bring_up_once(void)
 				gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_NONE, 4, true);
 				gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_NONE, 6, true);
 				spi_transfer = geni_transfer;
-				if (focaltech_probe()) {
+				if (selected_touch_probe()) {
 					using_geni = true;
 					printf("ft3683g: ready on GENI SPI (src=%uHz div=%u actual=%uHz)\n",
 					    se_source_hz, divider, divider ? se_source_hz / divider : 0);
@@ -1337,11 +1708,11 @@ bring_up_once(void)
 	}
 
 	spi_transfer = bitbang_transfer;
-	for (int attempt = 0; attempt < 2; attempt++) {
+	for (int attempt = 0; attempt < (goodix_mode ? 1 : 2); attempt++) {
 		bitbang_in = attempt == 0 ? PIN_MISO : PIN_MOSI;
 		bitbang_out = attempt == 0 ? PIN_MOSI : PIN_MISO;
 		bitbang_init();
-		if (focaltech_probe()) {
+		if (selected_touch_probe()) {
 			printf("ft3683g: ready on bitbang SPI (in=gpio%u, out=gpio%u)\n", bitbang_in, bitbang_out);
 			return true;
 		}
@@ -1415,6 +1786,10 @@ touch_alive(void)
 {
 	uint8_t high = 0, low = 0;
 
+	if (goodix_mode) {
+		uint8_t version[28];
+		return gdx_read(GARNET_GDX_VERSION, version, sizeof(version)) && gdx_checksum(version, sizeof(version));
+	}
 	return focaltech_read(FOCALTECH_CHIP_ID_H, &high, 1) && focaltech_read(FOCALTECH_CHIP_ID_L, &low, 1) && id_valid(high, low);
 }
 
@@ -1504,6 +1879,10 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 		return;
 	}
+	/* Avoid repeated hardware resets in the first Goodix experiment. */
+	if (goodix_mode) {
+		recovery = 0;
+	}
 	PE_parse_boot_argn("touch_health", &recovery, sizeof(recovery));
 	health_looks = 250000 / poll_us;
 	if (health_looks == 0) {
@@ -1512,7 +1891,7 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 	health_line("bring-up done");
 
 	while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
-		bool pending = !gpio_get(PIN_INT);
+		bool pending = goodix_mode || !gpio_get(PIN_INT);
 
 		health.polls++;
 		if (pending || ++idle >= idle_looks) {
@@ -1520,29 +1899,40 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 			__atomic_store_n(&busy, true, __ATOMIC_SEQ_CST);
 			if (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 				uint64_t spi_t0 = now_us();
-				bool ok = focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report));
+				uint32_t ncnt = 0;
+				bool frame = false;
+				bool ok = goodix_mode ? gdx_poll(&ncnt, &frame) :
+				    focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report));
+				if (!goodix_mode && ok) {
+					ncnt = report[1] & 0x0f;
+					frame = true;
+				}
 				uint64_t spi_t1 = now_us();
 				uint64_t spi_dt = spi_t1 - spi_t0;
 				static uint64_t pt_last_touch_us;
 
 				hakios_pt_record(PT_TOUCH_READ, (uint32_t)(spi_dt > UINT32_MAX ? UINT32_MAX : spi_dt),
-				    ok ? (uint32_t)(report[1] & 0x0f) : 0xffu, using_gpi ? 2u : (using_geni ? 1u : 0u), 0);
+				    ok ? ncnt : 0xffu, using_gpi ? 2u : (using_geni ? 1u : 0u), 0);
 				health.spi_timed++;
 				health.spi_us_sum += spi_dt;
 				if (spi_dt > health.spi_us_max) {
 					health.spi_us_max = spi_dt;
 				}
-				if (ok) {
+				if (ok || goodix_mode) {
 					extern uint64_t hakios_tch_last_down_us;
 					extern uint64_t hakios_tch_last_up_us;
 					extern uint32_t hakios_tch_active;
-					uint32_t ncnt = (uint32_t)(report[1] & 0x0f);
 					uint32_t prev_active = __atomic_load_n(&hakios_tch_active, __ATOMIC_RELAXED);
 					uint32_t now_active = 0;
 
-					health.reads++;
-					failing = 0;
-					if (ncnt != 0) {
+					if (ok) {
+						health.reads++;
+						failing = 0;
+					} else {
+						health.failed++;
+						failing++;
+					}
+					if (frame && ncnt != 0) {
 						health.reports++;
 						if (pt_last_touch_us != 0 && spi_t1 > pt_last_touch_us) {
 							uint64_t gap = spi_t1 - pt_last_touch_us;
@@ -1552,7 +1942,9 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 						}
 						pt_last_touch_us = spi_t1;
 					}
-					decode_report(report);
+					if (!goodix_mode) {
+						decode_report(report);
+					}
 					/* Derive active state from decoded contacts[] (FT3683G UP reports keep ncnt>=1). */
 					for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 						if (contacts[i].down) {
@@ -1616,7 +2008,7 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 void
 hakios_ft3683g_init(void)
 {
-	int32_t ts = 0, gt = 0;
+	int32_t ts = 0, gt = 0, goodix = 0;
 	thread_t t;
 
 	if (!hakios_board_has(HAKIOS_HAS_TOUCH_FT3683G)) {
@@ -1632,6 +2024,9 @@ hakios_ft3683g_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	(void)PE_parse_boot_argn("touch_goodix", &goodix, sizeof(goodix));
+	goodix_mode = goodix == 1;
+	printf("garnet-touch: selected %s\n", goodix_mode ? "Goodix Berlin-D (experimental)" : "FocalTech FT3683G");
 	started = true;
 	if (kernel_thread_start(ft3683g_thread, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
