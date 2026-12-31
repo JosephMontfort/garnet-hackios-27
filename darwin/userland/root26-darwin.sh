@@ -154,6 +154,9 @@ pac_strip "$OBJ/pm_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# opt-in Dynamic Island MobileGestalt cache helper (sets DeviceSupportsDynamicIsland=true when island= is passed)
+$DYN -framework CoreFoundation -lMobileGestalt -o "$OBJ/mg_extra" "$RN/userland/mg_extra.c"
+pac_strip "$OBJ/mg_extra"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
@@ -179,6 +182,11 @@ pac_strip "$OBJ/oslog"
 $DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
+# Face ID engine (ported from melvincarroz/ios-hyper 49d6b60: components/faceid/faceunlockd.m): front camera Vision
+# faceprints for SpringBoard and Settings (libhakios-faceid); launchd job com.ioshyper.faceunlockd
+$DYN -fobjc-arc -I"$US/src" -framework Foundation -framework CoreGraphics -framework CoreVideo -framework Vision -o "$OBJ/faceunlockd" "$RN/../components/faceid/faceunlockd.m"
+pac_strip "$OBJ/faceunlockd"
+"$LDID" -S"$RN/../components/faceid/faceunlockd.entitlements" "$OBJ/faceunlockd"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -193,6 +201,7 @@ cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
 cp "$OBJ/installerd" "$T/bin/installerd"
+cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"
@@ -202,6 +211,7 @@ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/mg_extra" "$T/bin/mg_extra"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
@@ -303,15 +313,23 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
-/hakios/lib/libhakios-tweaks.dylib Preferences
+/hakios/lib/libhakios-tweaks.dylib Preferences Sileo
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-storeget.dylib AppStore
+/hakios/lib/libhakios-cellular.dylib SpringBoard Preferences MobilePhone
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard Spotlight Photos Camera
+/hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
+/hakios/lib/libhakios-island.dylib SpringBoard
+/hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
+/hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
 [ -z "${INJECT_MORE:-}" ] || echo "$INJECT_MORE" >> $T/etc/inject.conf
+# TWEAKS_APPS="App1 App2": additional app executables that load /var/jb/usr/lib/TweakInject tweaks
+[ -z "${TWEAKS_APPS:-}" ] || echo "/hakios/lib/libhakios-tweaks.dylib $TWEAKS_APPS" >> "$T/etc/inject.conf"
 # LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
 [ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
 # WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
@@ -417,9 +435,31 @@ done
 # (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
 # image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
 # half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+# Also drop background ML/telemetry/unused-hardware daemons confirmed in garnet 155430 cputop/exec logs
+# (contextstored 8.2s, healthd 4.9s, homed 4.4s, dasd 4.3s, routined 3.2s, SKMediaEvent/SetStoreUpdateService SIGKILL loops).
+for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices \
+	com.apple.healthd com.apple.homed com.apple.routined \
+	com.apple.contextstored com.apple.dasd \
+	com.apple.SensorKit.SKMediaEvent com.apple.SetStoreUpdateService; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# Keep configd alive across Jetsam pressure waves (same root cause as ios-hyper 11-26): Apple's plist carries
+# EnablePressuredExit and mkjobs.py strips KeepAlive. In pre-30 (L390893), Jetsam killed configd[55] with
+# signal 9 (reason namespace 1 code 0x11), wiping en1's DHCP lease and killing mobile internet for the rest of
+# the boot (even across Airplane Mode toggles). Remove EnablePressuredExit and keep it alive; net_test cell
+# also watches IPConfiguration's Mach port for dead-name and re-provisions en1 if configd ever restarts.
+if [ -f "$J/com.apple.configd.plist" ]; then
+	python3 - "$J/com.apple.configd.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job.pop('EnablePressuredExit', None)
+job['KeepAlive'] = True
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+print('  job com.apple.configd: KeepAlive=True, EnablePressuredExit removed')
+PY
+fi
 # IPA installer root daemon (from melvincarroz/ios-hyper 0d349c3): serves local IPA sideloading + App Store GET socket
 cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -445,6 +485,9 @@ cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
 </plist>
 PLIST
 echo "  job com.ioshyper.installerd"
+# Face ID engine (ported from melvincarroz/ios-hyper 49d6b60): SCAN / ENROLL for SpringBoard and Settings over /dev/hakios-camera
+cp "$RN/../components/faceid/com.ioshyper.faceunlockd.plist" "$J/com.ioshyper.faceunlockd.plist"
+echo "  job com.ioshyper.faceunlockd"
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
@@ -454,14 +497,44 @@ echo "  job com.ioshyper.installerd"
 # AMS has no account, so the App Store never leaves its first launch phase -- are made by accountsd's own
 # ACDDatabaseInitializer, and nothing ever asks it for them here (measured: its
 # updateDefaultContentIfNecessary: is never entered). A migration is what asks.
-python3 - "$T/var/mobile/Library/Preferences/com.apple.migration.plist" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" "${MIGRATION_FROM:-}" <<'PY'
-import plistlib, sys
+python3 - "$T/var" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" "${MIGRATION_FROM:-}" <<'PY'
+import os, plistlib, sys
+var_dir = sys.argv[1]
 build = plistlib.load(open(sys.argv[2], 'rb'))['ProductBuildVersion']
 last = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else build
-with open(sys.argv[1], 'wb') as f:
-    plistlib.dump({'LastSystemVersion': last, 'DMLastMigrationResults': {'success': True, 'buildVersion': last}}, f,
-                  fmt=plistlib.FMT_BINARY)
+payload = {'LastSystemVersion': last, 'DMLastMigrationResults': {'success': True, 'buildVersion': last}}
+# Darwin 26/27 datamigrator reads com.apple.migration as root AND mobile, in Preferences and ByHost (empty host id).
+targets = (
+    'mobile/Library/Preferences/com.apple.migration.plist',
+    'mobile/Library/Preferences/com.apple.DataMigration.plist',
+    'mobile/Library/Preferences/ByHost/com.apple.migration..plist',
+    'mobile/Library/Preferences/ByHost/com.apple.migration.plist',
+    'root/Library/Preferences/com.apple.migration.plist',
+    'root/Library/Preferences/ByHost/com.apple.migration..plist',
+    'root/Library/Preferences/ByHost/com.apple.migration.plist',
+)
+for rel in targets:
+    path = os.path.join(var_dir, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        plistlib.dump(payload, f, fmt=plistlib.FMT_BINARY)
+print('root26-darwin.sh: stamped migration plists for build ' + last + f' ({len(targets)} files)')
 PY
+printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\t/var/root/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\t/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
+for rel in \
+	mobile/Library/Preferences/com.apple.migration.plist \
+	mobile/Library/Preferences/com.apple.DataMigration.plist \
+	mobile/Library/Preferences/ByHost/com.apple.migration..plist \
+	mobile/Library/Preferences/ByHost/com.apple.migration.plist; do
+	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
+done >> "$T/etc/var.skel"
+for rel in \
+	root/Library/Preferences/com.apple.migration.plist \
+	root/Library/Preferences/ByHost/com.apple.migration..plist \
+	root/Library/Preferences/ByHost/com.apple.migration.plist; do
+	printf 'f\t600\t0\t0\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
+done >> "$T/etc/var.skel"
 # Messages' banners: IMDPersistence posts no notification for a message while it believes a migration is under way,
 # which it decides by kIMDPersistenceLastBuild in com.apple.imdsmsrecordstore against this build. Messages' own
 # migration plug-in writes it after an install or an update, and none runs here, so this image's build is written
@@ -557,7 +630,13 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
+# Paravirtual H.264 encoder (openh264, components/video/src/vtparavirt.c): MUST precede libhakios-capture.dylib so
+# VideoToolbox registers the paravirtual host before cameracaptured checks VTParavirtualizationIsRunningInGuest().
+[ -f "$OBJ/libhakios-videoenc.dylib" ] && echo "/hakios/lib/libhakios-videoenc.dylib cameracaptured replayd" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
+# replayd: software HEVC VideoToolbox encoder registration + AVAssetWriterInput codec steering for screen recording
+# (src: darwin/userland/inject_replayd.c). Without AppleAVE2, replayd records but fails to encode/save the MP4.
+echo "/hakios/lib/libhakios-replayd.dylib replayd" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
@@ -582,14 +661,18 @@ echo "/hakios/lib/libhakios-weather.dylib Weather WeatherWidget WeatherIntents W
 # between two launches of the App Store -- a change to it then costs a rebuild of one dylib and a kill, not
 # a new image and a new boot (the difference is about eight minutes a question).
 if [ -n "${STOREFRONT:-}" ]; then
-	if [ -n "${STORE_FROM_VAR:-}" ]; then
-		mkdir -p $T/var/hakios
-		cp "$OBJ/libhakios-store.dylib" $T/var/hakios/libhakios-store.dylib
-		printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
-		printf 'f\t644\t0\t0\t/private/var/hakios/libhakios-store.dylib\t/var/hakios/libhakios-store.dylib\n' >> $T/etc/var.skel
-		echo "/var/hakios/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
-	else
-		echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
+	# When ZERO_MAC_FAIRPLAY=1, libhakios-store27.dylib supersedes libhakios-store.dylib in
+	# appstored/amsaccountsd/AppStore/accountsd; injecting both double-hooks AMS/ACAccountStore.
+	if [ "${ZERO_MAC_FAIRPLAY:-0}" != 1 ]; then
+		if [ -n "${STORE_FROM_VAR:-}" ]; then
+			mkdir -p $T/var/hakios
+			cp "$OBJ/libhakios-store.dylib" $T/var/hakios/libhakios-store.dylib
+			printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
+			printf 'f\t644\t0\t0\t/private/var/hakios/libhakios-store.dylib\t/var/hakios/libhakios-store.dylib\n' >> $T/etc/var.skel
+			echo "/var/hakios/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
+		else
+			echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
+		fi
 	fi
 	# ... and every process that signs with AMS Mescal, not only the App Store: Weather and its widget (their
 	# forecast requests are Mescal-signed the same way), WeatherKit's auth service (Maps' weather badge:
@@ -612,7 +695,12 @@ if [ -n "${STOREFRONT:-}" ]; then
 	# work. locationd signs gs-loc by a different path (NOT the AMSMescalSession sapd hook), so it never needed
 	# this inject. => locationd is REMOVED from the list below. demod/momentsd are kept (no observed hang); if
 	# a non-signing daemon ever hangs the same way, drop it here too.
-	echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+	if [ "${ZERO_MAC_FAIRPLAY:-0}" = 1 ]; then
+		# libhakios-store27.dylib already hooks all AMSMescal* methods in appstored, itunesstored, and AppStore.
+		echo "/hakios/lib/libhakios-mescal.dylib itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+	else
+		echo "/hakios/lib/libhakios-mescal.dylib appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+	fi
 	# sapd ON THE PHONE: the SAP/Mescal signer the inject above POSTs to at 127.0.0.1:8099. It is ipatool's
 	# engine -- Apple's macOS CoreFP run in a Unicorn x86 emulator -- cross-built for ios/arm64 on Linux
 	# (tools/sapd/build-ios.sh). The binary (8.6 MB) and its SAP asset cache (37 MB) are
@@ -641,11 +729,51 @@ if [ -n "${STOREFRONT:-}" ]; then
 		printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
 	fi
 fi
+# ZERO_MAC_FAIRPLAY=1: opt-in on-device Apple ID self-2FA, FairPlay auto-enroll (127.0.0.1:6969),
+# and /dev/hakios_fp pager registrar (components/apple-id/zero-mac/). Leaves default bring-up untouched.
+if [ "${ZERO_MAC_FAIRPLAY:-0}" = 1 ]; then
+	mkdir -p "$T/bin" "$T/Library/LaunchDaemons" "$T/var/hakios_sapd"
+	[ -f "$OBJ/hakios-anisetted" ] && cp "$OBJ/hakios-anisetted" "$T/bin/hakios-anisetted" && chmod 755 "$T/bin/hakios-anisetted"
+	[ -f "$OBJ/hakios-fpdec" ] && cp "$OBJ/hakios-fpdec" "$T/bin/hakios-fpdec" && chmod 755 "$T/bin/hakios-fpdec"
+	printf 'http://127.0.0.1:6969\n' > "$T/var/hakios_sapd/anisette_url.txt"
+	printf 'd\t755\t0\t0\t/private/var/hakios_sapd\n' >> "$T/etc/var.skel"
+	printf 'f\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/var/hakios_sapd/anisette_url.txt\n' >> "$T/etc/var.skel"
+	printf 'd\t755\t0\t0\t/private/var/hakios\n' >> "$T/etc/var.skel"
+	printf 'd\t700\t0\t0\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
+	echo "/hakios/lib/libhakios-store27.dylib akd appstored itunesstored AppStore StoreKitUIService accountsd amsaccountsd Preferences appleaccountd cdpd ind familycircled passd" >> "$T/etc/inject.conf"
+	echo "/hakios/lib/libhakios-fp27.dylib installd installcoordinationd com.apple.MobileInstallationHelperService" >> "$T/etc/inject.conf"
+	cat > "$T/Library/LaunchDaemons/com.hakios.anisetted.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.anisetted</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/hakios-anisetted</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>JetsamPriority</key>
+	<integer>100</integer>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+</dict>
+</plist>
+PLIST
+fi
 # SIGNIN=1: and the keychain class that Apple ID sign-in cannot store here (components/apple-id/src/inject_kc.c). Apart
 # from a sign-in it changes nothing, so it is its own knob.
 if [ -n "${SIGNIN:-}" ]; then
 	echo "/hakios/lib/libhakios-kc.dylib akd accountsd" >> $T/etc/inject.conf
 fi
+# libstdc++.6 compatibility shim for apps linking /usr/lib/libstdc++.6.dylib (Instagram, PUBG Mobile)
+echo "/hakios/lib/libstdc++.6.dylib Instagram ShadowTrackerExtra" >> $T/etc/inject.conf
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
 import pathlib, plistlib, sys
@@ -735,7 +863,7 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/mg_extra -w 300 island-boot &"; echo "/hakios/bin/faceunlockd &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; [ "${ZERO_MAC_FAIRPLAY:-0}" = 1 ] && echo "/hakios/bin/hakios-anisetted >> /var/anisetted.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

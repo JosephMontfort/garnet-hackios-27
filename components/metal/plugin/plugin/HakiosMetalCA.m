@@ -3038,7 +3038,7 @@ hm_m2v_missing(const char *class, const char *selector)
  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
  * With the device the text is there from the first frames (with the static groups off: -[HakiosMetalCommandBuffer initWithHakiosQueue:]).
  */
-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,faceunlockd"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -6068,7 +6068,7 @@ HM_REFUSES_OUT_LOUD
 	[self hakiosShadow:surface];
 }
 
-static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
+static inline uint8_t hm_clamp8i(int32_t v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 - (void)hakiosConvertYCbCr
 {
@@ -6076,40 +6076,78 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 1);
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
-	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
 	uint8_t *rows = malloc(w * h * 4);
 
 	if (rows == NULL || luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
 		free(rows);
 		return;
 	}
-	for (size_t j = 0; j < h; j++) {
-		const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
-		uint8_t *out = rows + j * w * 4;
+	/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
+	 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
+	 * too, the live wallpaper came out in colours it never had. */
+	if (_ycbcrFormat == (MTLPixelFormat)540) {
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+			const size_t pairW = MIN(w >> 1, cw);
+			size_t i = 0;
 
-		for (size_t i = 0; i < w; i++) {
-			const size_t c = MIN(i / 2, cw - 1) * 2;
-
-			/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
-			 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
-			 * too, the live wallpaper came out in colours it never had. */
-			if (_ycbcrFormat == (MTLPixelFormat)540) {
-				out[4 * i] = cl[c + 1];
-				out[4 * i + 1] = yl[i];
-				out[4 * i + 2] = cl[c];
-				out[4 * i + 3] = 255;
-				continue;
+			for (size_t p = 0; p < pairW; p++, i += 2) {
+				const uint8_t cb = cl[p * 2], cr = cl[p * 2 + 1];
+				out[0] = cr; out[1] = yl[i];     out[2] = cb; out[3] = 255;
+				out[4] = cr; out[5] = yl[i + 1]; out[6] = cb; out[7] = 255;
+				out += 8;
 			}
-			const float y = (yl[i] - yo) * ys, cb = (cl[c] - 128.0f) * cs, cr = (cl[c + 1] - 128.0f) * cs;
-			const float r = y + 2.0f * (1.0f - kr) * cr, b = y + 2.0f * (1.0f - kb) * cb;
-			const float g = (y - kr * r - kb * b) / kg;
+			for (; i < w; i++) {
+				const size_t c = MIN(i >> 1, cw - 1) * 2;
+				out[0] = cl[c + 1]; out[1] = yl[i]; out[2] = cl[c]; out[3] = 255;
+				out += 4;
+			}
+		}
+	} else {
+		/* Fixed-point Q12 YCbCr -> RGBA8 (BT.709 when _ycbcr == 2, else BT.601; full vs video range) */
+		const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+		const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
+		const int32_t yo = _ycbcrFull ? 0 : 16;
+		const int32_t cy = (int32_t)(ys * 4096.0f + 0.5f);
+		const int32_t cr_r = (int32_t)(2.0f * (1.0f - kr) * cs * 4096.0f + 0.5f);
+		const int32_t cb_b = (int32_t)(2.0f * (1.0f - kb) * cs * 4096.0f + 0.5f);
+		const int32_t cr_g = (int32_t)(-(2.0f * kr * (1.0f - kr) / kg) * cs * 4096.0f - 0.5f);
+		const int32_t cb_g = (int32_t)(-(2.0f * kb * (1.0f - kb) / kg) * cs * 4096.0f - 0.5f);
 
-			out[4 * i] = hm_clamp8(r);
-			out[4 * i + 1] = hm_clamp8(g);
-			out[4 * i + 2] = hm_clamp8(b);
-			out[4 * i + 3] = 255;
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+			const size_t pairW = MIN(w >> 1, cw);
+			size_t i = 0;
+
+			for (size_t p = 0; p < pairW; p++, i += 2) {
+				const int32_t cb = (int32_t)cl[p * 2] - 128, cr = (int32_t)cl[p * 2 + 1] - 128;
+				const int32_t dr = cr_r * cr + 2048, dg = cr_g * cr + cb_g * cb + 2048, db = cb_b * cb + 2048;
+				const int32_t y0 = ((int32_t)yl[i] - yo) * cy;
+				const int32_t y1 = ((int32_t)yl[i + 1] - yo) * cy;
+
+				out[0] = hm_clamp8i((y0 + dr) >> 12);
+				out[1] = hm_clamp8i((y0 + dg) >> 12);
+				out[2] = hm_clamp8i((y0 + db) >> 12);
+				out[3] = 255;
+				out[4] = hm_clamp8i((y1 + dr) >> 12);
+				out[5] = hm_clamp8i((y1 + dg) >> 12);
+				out[6] = hm_clamp8i((y1 + db) >> 12);
+				out[7] = 255;
+				out += 8;
+			}
+			for (; i < w; i++) {
+				const size_t c = MIN(i >> 1, cw - 1) * 2;
+				const int32_t cb = (int32_t)cl[c] - 128, cr = (int32_t)cl[c + 1] - 128;
+				const int32_t y0 = ((int32_t)yl[i] - yo) * cy;
+
+				out[0] = hm_clamp8i((y0 + cr_r * cr + 2048) >> 12);
+				out[1] = hm_clamp8i((y0 + cr_g * cr + cb_g * cb + 2048) >> 12);
+				out[2] = hm_clamp8i((y0 + cb_b * cb + 2048) >> 12);
+				out[3] = 255;
+				out += 4;
+			}
 		}
 	}
 	(void)hakios_metal_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
@@ -6342,9 +6380,15 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	 * its refusal, with the numbers) */
 	if (hakios_metal_texture_replace_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					       (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
-		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
-			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
-			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error());
+		static uint32_t replace_refused;
+		uint32_t n = ++replace_refused;
+
+		if (n <= 8 || n % 500 == 0) {
+			hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied%s\n",
+				 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
+				 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error(),
+				 n > 8 ? " (rate-limited)" : "");
+		}
 	}
 }
 
@@ -7537,6 +7581,33 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 
 /* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
+/*
+ * A direct (non-shadow) IOSurface-backed texture written by the GPU (e.g. cameracaptured's VTMTSComputeFunction
+ * writing plane 0/1 of a 2-plane '420f' preview IOSurface): bump the IOSurface seed on completion so cross-process
+ * shadow consumers (backboardd's format-500 YCbCr shadow) see the new frame instead of caching the first frame forever.
+ */
+static void
+hm_bump_iosurface_seed(HakiosMetalTexture *tex, id<MTLCommandBuffer> cb)
+{
+	IOSurfaceRef surf;
+
+	if (tex == nil || [tex hakiosIsShadow] || [tex iosurfacePlane] != 0) {
+		return;
+	}
+	surf = [tex iosurface];
+	if (surf == NULL) {
+		return;
+	}
+	CFRetain(surf);
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)done;
+		if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+			IOSurfaceUnlock(surf, kIOSurfaceLockAvoidSync, NULL);
+		}
+		CFRelease(surf);
+	}];
+}
+
 static void
 hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 {
@@ -7544,7 +7615,11 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 		[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
 		return;
 	}
-	if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]] || ![(HakiosMetalTexture *)t hakiosIsShadow]) {
+	if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]]) {
+		return;
+	}
+	if (![(HakiosMetalTexture *)t hakiosIsShadow]) {
+		hm_bump_iosurface_seed((HakiosMetalTexture *)t, cb);
 		return;
 	}
 	[(HakiosMetalTexture *)t hakiosRefreshShadow];
@@ -9775,13 +9850,18 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
-	if ([(HakiosMetalTexture *)texture hakiosIsShadow] && ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
-		HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
-		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			(void)cb;
-			[written hakiosWriteBackShadow];
-			[written release];
-		}];
+	if (texture != nil && [texture isKindOfClass:[HakiosMetalTexture class]] &&
+	    ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
+		if ([(HakiosMetalTexture *)texture hakiosIsShadow]) {
+			HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
+			[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+				(void)cb;
+				[written hakiosWriteBackShadow];
+				[written release];
+			}];
+		} else {
+			hm_bump_iosurface_seed((HakiosMetalTexture *)texture, _commandBuffer);
+		}
 	}
 	if (texture != nil && index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;

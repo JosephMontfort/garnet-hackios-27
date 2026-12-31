@@ -21,6 +21,11 @@
 #undef spmi_channel
 
 extern char log_text[];
+#define RSC_AT 0x50000000UL
+static bool test_bt_holds_shared;
+static uint32_t rpmh_written_addr[64], rpmh_written_data[64];
+static unsigned rpmh_written_count;
+static uint32_t rsc_cmd_addr[3], rsc_cmd_data[3], rsc_cmd_enabled;
 
 /* ---- the made-up SoC's blocks (workbench/devices/phone-video: smmu { } and ipc { }) ----------------------- */
 
@@ -78,6 +83,12 @@ hakios_test_rd(vm_offset_t address)
 	if (spmi_model_has(address)) {
 		return spmi_model_rd(address);
 	}
+	if (address >= RSC_AT && address < RSC_AT + 0x10000) {
+		uint32_t off = (uint32_t)(address - RSC_AT);
+		if (off == 0x0d00 + 0x18) return 1;        /* TCS_STATUS: free */
+		if (off == 0x0d00 + 0x04) return 1;        /* TCS_IRQ_STATUS: done */
+		return 0;
+	}
 	return 0;
 }
 
@@ -103,6 +114,25 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	}
 	if (spmi_model_has(address)) {
 		spmi_model_wr(address, value);
+		return;
+	}
+	if (address >= RSC_AT && address < RSC_AT + 0x10000) {
+		uint32_t off = (uint32_t)(address - RSC_AT);
+		for (unsigned c = 0; c < 3; c++) {
+			if (off == 0x0d00 + 0x30 + 0x14 * c + 4) rsc_cmd_addr[c] = value;
+			if (off == 0x0d00 + 0x30 + 0x14 * c + 8) rsc_cmd_data[c] = value;
+		}
+		if (off == 0x0d00 + 0x1c) {
+			rsc_cmd_enabled = value;
+		} else if (off == 0x0d00 + 0x14 && (value & (1u << 24))) {
+			for (unsigned c = 0; c < 3; c++) {
+				if ((rsc_cmd_enabled & (1u << c)) && rpmh_written_count < 64) {
+					rpmh_written_addr[rpmh_written_count] = rsc_cmd_addr[c];
+					rpmh_written_data[rpmh_written_count] = rsc_cmd_data[c];
+					rpmh_written_count++;
+				}
+			}
+		}
 		return;
 	}
 	if (address == IPCC_AT + 0x1c) {                                /* (IPCC_CLEAR): that one heard, the next named */
@@ -191,7 +221,17 @@ void loader_return(void) { }
 #define __offsetof offsetof
 #define VM_WIMG_IO 2
 #define KERNEL 1
+bool
+hakios_bt_holds_rail(const char *resource)
+{
+	if (!test_bt_holds_shared || resource == NULL) {
+		return false;
+	}
+	return strcmp(resource, "ldob14") == 0 || strcmp(resource, "ldoe1") == 0 || strcmp(resource, "ldoe10") == 0;
+}
+
 #define HAKIOS_MMIO_TEST 1
+#define HAKIOS_TEST_BT_HOLDS_RAIL 1
 #include "board/board.c"
 #define get wifi_get
 #include "board/wifi.c"
@@ -725,6 +765,63 @@ second_bus(void)
 	    "the reads the survey needs and no write (%u transfers, %u writes, %u elsewhere)", spmi.transfers, spmi.writes, spmi.elsewhere);
 }
 
+/* Wi-Fi radio rail power-down must not switch off shared RPMh LDOs held by Bluetooth (Garnet: ldob14, ldoe1, ldoe10). */
+static void
+bt_shared_rails(void)
+{
+	static uint8_t fake_cmd_db[4096];
+	struct cmd_db_header *hdr = (struct cmd_db_header *)fake_cmd_db;
+	struct cmd_db_entry *entries = (struct cmd_db_entry *)(hdr->data);
+	static const struct { const char *name; uint32_t addr; } rails[5] = {
+		{ "ldob11", 0x40010 }, { "ldoe1", 0x40020 }, { "ldob14", 0x40030 },
+		{ "ldoe11", 0x40040 }, { "ldoe10", 0x40050 },
+	};
+	unsigned off_writes = 0;
+	bool ldob11_off = false, ldoe11_off = false, shared_off = false;
+
+	board = "garnet";
+	boot_args = "";
+	pause_ms = 0;
+	step = 11;
+	memset(fake_cmd_db, 0, sizeof(fake_cmd_db));
+	hdr->magic[0] = 0xdb; hdr->magic[1] = 0x30; hdr->magic[2] = 0x03; hdr->magic[3] = 0x0c;
+	hdr->slave[0].id = CMD_DB_VRM;
+	hdr->slave[0].header_offset = 0;
+	hdr->slave[0].count = 5;
+	for (unsigned i = 0; i < 5; i++) {
+		strncpy(entries[i].id, rails[i].name, sizeof(entries[i].id));
+		entries[i].address = rails[i].addr;
+	}
+	cmd_db = hdr;
+	rsc.base = RSC_AT;
+	rsc.size = 0x10000;
+	radio_rails_on = false;
+	rpmh_written_count = 0;
+	test_bt_holds_shared = true;
+
+	CHECK(hakios_wifi_radio_rails(true), "all 5 radio rails powered on");
+	CHECK(rpmh_written_count == 15, "5 rails x 3 VRM writes on power-up (%u)", rpmh_written_count);
+
+	rpmh_written_count = 0;
+	CHECK(hakios_wifi_radio_rails(false), "radio rails power-down succeeded");
+	for (unsigned i = 0; i < rpmh_written_count; i++) {
+		if (rpmh_written_data[i] == 0) {
+			off_writes++;
+			if (rpmh_written_addr[i] == 0x40010 + 4) ldob11_off = true;
+			if (rpmh_written_addr[i] == 0x40040 + 4) ldoe11_off = true;
+			if (rpmh_written_addr[i] == 0x40020 + 4 || rpmh_written_addr[i] == 0x40030 + 4 ||
+			    rpmh_written_addr[i] == 0x40050 + 4) shared_off = true;
+		}
+	}
+	CHECK(off_writes == 2 && ldob11_off && ldoe11_off && !shared_off,
+	    "only Wi-Fi-private rails off (off=%u ldob11=%d ldoe11=%d shared=%d)",
+	    off_writes, ldob11_off, ldoe11_off, shared_off);
+	CHECK(logged("ldoe10\" at 0x40050): kept on (held by Bluetooth)") &&
+	    logged("ldob14\" at 0x40030): kept on (held by Bluetooth)") &&
+	    logged("ldoe1\" at 0x40020): kept on (held by Bluetooth)"),
+	    "shared BT rails logged as kept on: %s", log_text);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -737,6 +834,7 @@ static const struct {
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "second_bus", second_bus },
+	{ "bt_shared_rails", bt_shared_rails },
 };
 
 int

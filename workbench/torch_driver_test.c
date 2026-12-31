@@ -840,6 +840,83 @@ off_by_default(void)
 	CHECK(spmi.transfers == 0, "... at the run's end either");
 }
 
+
+/* ---- PM6150L flash-v2 (Garnet): dual-channel torch (0x5d3, alarm 0x424) ------------------------ */
+
+static bool
+pm6150l_is_lit(void)
+{
+	return (flash_model.reg[0x46] & 0x80) && (flash_model.reg[0x4c] & 0x03) == 0x03;
+}
+
+static void
+pm6150l_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
+{
+	bool was = pm6150l_is_lit();
+
+	if (reg != 0x40 && reg != 0x41 && reg != 0x43 && reg != 0x44 && reg != 0x46 &&
+	    reg != 0x47 && reg != 0x49 && reg != 0x4a && reg != 0x4c) {
+		forbidden_writes++;
+		fprintf(stderr, "MODEL(PM6150L): forbidden write to register 0x%02x\n", reg);
+	}
+	if ((reg == 0x43 || reg == 0x44) && (value & 0x7fu) > highest_target) {
+		highest_target = value & 0x7f;
+	}
+	if (!stuck) {
+		p->reg[reg] = value;
+	}
+	if (pm6150l_is_lit()) {
+		if (!was) {
+			times_lit++;
+		}
+		lit_too_bright |= (p->reg[0x47] & 0x0f) != 0 ||
+		    (p->reg[0x43] & 0x7f) > 5 || (p->reg[0x44] & 0x7f) > 5;
+	}
+}
+
+static void
+pm6150l_for_darwin(void)
+{
+	phone("garnet");
+	spmi_version_7(hakios_board()->spmi.observer, 0, 24, 40);
+	flash_model.written = pm6150l_written;
+	flash_model.reg[0x04] = 0x18;   /* flash LED module */
+	flash_model.reg[0x05] = 0x01;   /* flash-v2 subtype */
+	flash_model.reg[0x40] = 0x13;   /* safety timer default */
+	flash_model.reg[0x41] = 0x13;
+	flash_model.reg[0x47] = 0x03;   /* high-current resolution before driver clears low nibble */
+	flash_model.reg[0x49] = 0x05;   /* non-SW strobe before driver clears [2:0] */
+	flash_model.reg[0x4a] = 0x05;
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 20000);
+	CHECK(logged("THE LIGHT IS DARWIN'S"), "garnet PM6150L device is made: %s", log_text);
+	CHECK(logged("PM6150L's flash LED module (0x5d300)"), "found at 0x5d3: %s", log_text);
+	CHECK(spmi.writes == 0, "nothing written before Darwin asks");
+	ask_for(1000);
+	WAIT_FOR(pm6150l_is_lit(), 3000);
+	CHECK(pm6150l_is_lit(), "both channels lit on PM6150L");
+	CHECK(spmi_get(&flash_model, 0x43) == 5 && spmi_get(&flash_model, 0x44) == 5,
+	    "both channels at 70 mA (code 5): ch0=%u ch1=%u",
+	    spmi_get(&flash_model, 0x43), spmi_get(&flash_model, 0x44));
+	CHECK((spmi_get(&flash_model, 0x47) & 0x0f) == 0, "12.5 mA/step resolution: %#x",
+	    spmi_get(&flash_model, 0x47));
+	CHECK(spmi_get(&flash_model, 0x40) == 0 && spmi_get(&flash_model, 0x41) == 0,
+	    "torch timers cleared: %#x %#x", spmi_get(&flash_model, 0x40), spmi_get(&flash_model, 0x41));
+	ask_for(0);
+	WAIT_FOR(!pm6150l_is_lit() && shown_level() == 0, 3000);
+	CHECK(!pm6150l_is_lit() && shown_level() == 0, "off cleanly");
+	hakios_torch_quiesce();
+	CHECK(spmi_get(&flash_model, 0x46) == 0 && spmi_get(&flash_model, 0x4c) == 0 &&
+	    spmi_get(&flash_model, 0x43) == 0 && spmi_get(&flash_model, 0x44) == 0,
+	    "PM6150L dark and zeroed at quiesce");
+	CHECK(forbidden_writes == 0, "%u forbidden writes on PM6150L", forbidden_writes);
+	CHECK(highest_target <= 5, "highest PM6150L target code %u (> 5)", highest_target);
+	CHECK(!lit_too_bright, "PM6150L lit too bright");
+	CHECK(alarm_model.writes == 0, "%u writes to alarm", alarm_model.writes);
+	CHECK(spmi.elsewhere == 0, "%u accesses outside arbiter", spmi.elsewhere);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -858,6 +935,7 @@ main(int argc, char **argv)
 		{ "light_once_read_back_fails", light_once_read_back_fails }, { "flags_read_fails_while_lit", flags_read_fails_while_lit },
 		{ "battery_goes_quiet_while_lit", battery_goes_quiet_while_lit },
 		{ "battery_quiet_before_the_light", battery_quiet_before_the_light }, { "no_battery_at_all", no_battery_at_all },
+		{ "pm6150l_for_darwin", pm6150l_for_darwin },
 	};
 
 	if (argc < 2) {

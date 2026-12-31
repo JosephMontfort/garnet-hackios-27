@@ -40,8 +40,12 @@
                                          * (0x2041, 0x2042): bt_translate */
 #define BT_Q_ADV_ADDRESS        0x80u   /* an advertising set's random address asked for before the set is made kept, and given it once it
                                          * is (bt_adv_*) */
+#define BT_Q_SCO_HCI            0x100u  /* force HCI-over-UART (0x00) data paths in Enhanced Setup/Accept Synchronous Connection (0x043d/0x043e)
+                                         * because Bluetooth controllers here have no PCM/I2S SCO link wired to Darwin's audio server */
+#define BT_Q_DROP_SCO           0x200u  /* drop outbound H4 SCO (0x03) packets before UART: WCN3990 crbtfw32 locks CTS=1 permanently on any
+                                         * H4 SCO frame (196B unfragmented or 64B chunked), killing A2DP (H4 ACL 0x02) for the rest of the boot */
 #define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
-                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS)
+                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_SCO_HCI | BT_Q_DROP_SCO)
 
 /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
 static inline unsigned
@@ -458,6 +462,105 @@ bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsign
 		return BT_ADV_HOLD;
 	}
 	return BT_ADV_PASS;
+}
+
+/*
+ * Enhanced Setup Synchronous Connection (0x043d, 59 param bytes) and Enhanced Accept Synchronous
+ * Connection Request (0x043e, 63 param bytes): bluetoothd requests hardware PCM/I2S SCO paths
+ * (Input/Output_Data_Path = 0x01) as on an iPhone. On UART-only controllers (WCN3990/WCN6750),
+ * rewrite any non-HCI/non-disabled data path (0x01..0xfe) to 0x00 (HCI) and clear PCM format,
+ * MSB position, and transport unit size so HFP/SCO audio travels over H4 SCO packets (type 0x03).
+ * Offsets per BT Core Spec Vol 4 Part E 7.1.45-7.1.46: base = 0 for 0x043d, base = 4 for 0x043e.
+ * Returns true if the command was modified.
+ */
+static inline bool
+bt_force_hci_sco_path(uint8_t *c, unsigned n, uint32_t quirks)
+{
+	uint16_t op = bt_opcode(c, n);
+	unsigned base;
+	uint8_t *params;
+	bool changed = false;
+
+	if (!(quirks & BT_Q_SCO_HCI) || n < 4 || n != 4u + c[3]) {
+		return false;
+	}
+	if (op == 0x043d && c[3] == 59) {
+		base = 0;
+	} else if (op == 0x043e && c[3] == 63) {
+		base = 4;
+	} else {
+		return false;
+	}
+	params = c + 4;
+	/* Input_Data_Path = base+50, Input_Transport_Unit_Size = base+52,
+	 * Input_Coded_Data_Format = base+46, Input_PCM_Data_Format_MSB_Position = base+48 */
+	if (params[base + 50] != 0x00 && params[base + 50] != 0xff) {
+		params[base + 50] = 0x00;
+		params[base + 52] = 0x00;
+		params[base + 46] = 0x00;
+		params[base + 48] = 0x00;
+		changed = true;
+	} else if (params[base + 50] == 0x00 && params[base + 52] != 0x00) {
+		params[base + 52] = 0x00;
+		changed = true;
+	}
+	/* Output_Data_Path = base+51, Output_Transport_Unit_Size = base+53,
+	 * Output_Coded_Data_Format = base+47, Output_PCM_Data_Format_MSB_Position = base+49 */
+	if (params[base + 51] != 0x00 && params[base + 51] != 0xff) {
+		params[base + 51] = 0x00;
+		params[base + 53] = 0x00;
+		params[base + 47] = 0x00;
+		params[base + 49] = 0x00;
+		changed = true;
+	} else if (params[base + 51] == 0x00 && params[base + 53] != 0x00) {
+		params[base + 53] = 0x00;
+		changed = true;
+	}
+	return changed;
+}
+
+/*
+ * Sniff HCI_Read_Buffer_Size (0x1005) Command Complete from the controller to learn its real
+ * HC_Synchronous_Data_Packet_Length (byte 9) and HC_Total_Num_Synchronous_Data_Packets (bytes 12..13).
+ * Format: 04 0e 0b <num_cmd> 05 10 00 <acl_len_lo> <acl_len_hi> <sco_len> <acl_num_lo> <acl_num_hi> <sco_num_lo> <sco_num_hi>
+ */
+static inline bool
+bt_sco_mtu_from_read_buffer_size(const uint8_t *ev, unsigned n, uint8_t *sco_len, uint16_t *sco_num)
+{
+	if (n < 14 || ev[0] != BT_H4_EVENT || ev[1] != 0x0e || ev[2] < 11 ||
+	    ev[4] != 0x05 || ev[5] != 0x10 || ev[6] != 0x00) {
+		return false;
+	}
+	if (sco_len != NULL) {
+		*sco_len = ev[9];
+	}
+	if (sco_num != NULL) {
+		*sco_num = (uint16_t)(ev[12] | ((uint16_t)ev[13] << 8));
+	}
+	return true;
+}
+
+/*
+ * Maximum H4 SCO (0x03) payload chunk size safe to transmit over UART to WCN3990/WCN6750.
+ * Apple's bluetoothd sends 192-byte SCO frames (03 03 00 c0, 196 B total) after _BCM_SCOBufferSizeControl
+ * (0xfe6e) is answered OK, which overflows WCN3990's SCO RX buffer and permanently wedges UART CTS=1.
+ * Returns 0 if the controller reported zero SCO buffers (drop cleanly); otherwise clamps to <= 60 B
+ * (fits within WCN3990's 60-byte SCO buffer and a single 16-word GENI UART TX FIFO).
+ */
+static inline bool
+bt_should_drop_sco(uint32_t quirks)
+{
+	return (quirks & BT_Q_DROP_SCO) != 0;
+}
+
+static inline unsigned
+bt_sco_chunk_limit(bool known, uint8_t sco_len, uint16_t sco_num)
+{
+	if (known && (sco_len == 0 || sco_num == 0)) {
+		return 0;
+	}
+	unsigned limit = (known && sco_len > 0) ? (unsigned)sco_len : 60u;
+	return limit > 60u ? 60u : limit;
 }
 
 #endif /* BOARD_BT_HCI_H */

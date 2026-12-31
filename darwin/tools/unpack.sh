@@ -52,19 +52,38 @@ if [ "$IPSW_IS_DIR" = 1 ]; then
 else
 	unzip -o -q "$IPSW" BuildManifest.plist -d "$OUT"
 fi
-# NAME PATH, for the images and the device tree of the IPSW's first build identity
-python3 - "$OUT/BuildManifest.plist" > "$WORK/parts" <<'PY'
+# NAME PATH, for the images and the device tree of the IPSW's matching DEVICE_CLASS (or first build identity)
+python3 - "$OUT/BuildManifest.plist" "${DEVICE_CLASS:-}" > "$WORK/parts" <<'PY'
 import plistlib, sys
 manifest = plistlib.load(open(sys.argv[1], 'rb'))
-identity = manifest['BuildIdentities'][0]['Manifest']
-print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'])
+want_cls = (sys.argv[2] or '').lower()
+bis = manifest['BuildIdentities']
+picked = None
+if want_cls:
+    for bi in bis:
+        info = bi.get('Info', {})
+        if str(info.get('DeviceClass', '')).lower() == want_cls and 'Customer Erase Install' in str(info.get('Variant', '')):
+            picked = bi
+            break
+    if picked is None:
+        for bi in bis:
+            if str(bi.get('Info', {}).get('DeviceClass', '')).lower() == want_cls:
+                picked = bi
+                break
+    if picked is None:
+        sys.exit(f'unpack.sh: DeviceClass {want_cls} not found in BuildManifest.plist')
+else:
+    picked = bis[0]
+info = picked.get('Info', {})
+print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'], info.get('DeviceClass', ''))
+identity = picked['Manifest']
 for key, name in (('OS', 'rootfs'), ('Cryptex1,SystemOS', 'cryptex/os'), ('Cryptex1,AppOS', 'cryptex/app'),
                   ('DeviceTree', 'devicetree')):
     if key in identity:
         print(name, identity[key]['Info']['Path'])
 PY
-read -r _ version build < <(grep '^version ' "$WORK/parts")
-echo "unpack.sh: iOS $version ($build) into $OUT"
+read -r _ version build devcls < <(grep '^version ' "$WORK/parts")
+echo "unpack.sh: iOS $version ($build, ${devcls:-default}) into $OUT"
 
 # 7z writes a link that leads out of its directory as an empty file and says so in its log ("Dangerous link
 # ... was ignored : PATH : TARGET"): those are made what they are.
@@ -112,7 +131,11 @@ image() { # image PATH-IN-IPSW: the disk image out of the IPSW, decrypted, in WO
 # adds by itself, and root26-darwin.sh takes any var.skel that is not empty: that stops here instead, and the
 # file is put in its place only when whole.
 var_skel() { # var_skel IMAGE
-	7z l -slt "$1" > "$WORK/listing" 2> /dev/null || true
+	local -a tflag=()
+	if [ "$(dd if="$1" bs=1 skip=32 count=4 2>/dev/null)" = "NXSB" ]; then
+		tflag=(-tAPFS)
+	fi
+	7z l -slt "${tflag[@]}" "$1" > "$WORK/listing" 2> /dev/null || true
 	if ! grep -q '^Path = private/var/' "$WORK/listing"; then
 		echo "unpack.sh: 7z lists nothing of /private/var in $1: no var.skel" >&2
 		return 1
@@ -137,14 +160,18 @@ unpack() { # unpack NAME PATH-IN-IPSW
 	rm -rf "$dir"
 	echo "unpack.sh: $1: $2"
 	image=$(image "$2")
-	7z x -y -snl "$image" -o"$dir" > "$WORK/7z.log" 2>&1 || true
+	local -a tflag=()
+	if [ "$(dd if="$image" bs=1 skip=32 count=4 2>/dev/null)" = "NXSB" ]; then
+		tflag=(-tAPFS)
+	fi
+	7z x -y -snl "${tflag[@]}" "$image" -o"$dir" > "$WORK/7z.log" 2>&1 || true
 	[ "$1" = rootfs ] && var_skel "$image"
 	rm "$image"
 	if ! grep -q '^Everything is Ok' "$WORK/7z.log"; then
 		# what 7z calls errors here are the links above and the LZBITMAP files ("Unsupported Method", finished
 		# below); anything else stops the unpacking
 		if grep -Ei '^ERROR|No space left|Disk full|Write error|Can not open output file' "$WORK/7z.log" | grep -v -e 'link .*was ignored' -e 'Unsupported Method' | grep -q .; then
-			grep -Ei '^ERROR|No space left|Disk full|Write error|Can not open output file' "$WORK/7z.log" | grep -v -e 'link .*was ignored' -e 'Unsupported Method' | head >&2
+			grep -Ei '^ERROR|No space left|Disk full|Write error|Can not open output file' "$WORK/7z.log" | grep -v -e 'link .*was ignored' -e 'Unsupported Method' | head -n 20 >&2
 			echo "unpack.sh: $1: 7z failed (its log: $WORK/7z.log)" >&2
 			trap - EXIT
 			exit 1
@@ -163,7 +190,14 @@ unpack() { # unpack NAME PATH-IN-IPSW
 
 while read -r name path; do
 	case "$name" in
-	rootfs | cryptex/os | cryptex/app) unpack "$name" "$path" ;;
+	rootfs) unpack "$name" "$path" ;;
+	cryptex/os | cryptex/app)
+		if [ "${SKIP_CRYPTEX:-0}" = "1" ]; then
+			echo "unpack.sh: skipping $name ($path) (SKIP_CRYPTEX=1)"
+		else
+			unpack "$name" "$path"
+		fi
+		;;
 	devicetree)
 		if [ "$IPSW_IS_DIR" = 1 ]; then
 			mv "$IPSW/$(basename "$path")" "$WORK/$(basename "$path")"

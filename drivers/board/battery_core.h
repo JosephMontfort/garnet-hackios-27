@@ -225,4 +225,80 @@ bat_time_minutes(const struct bat_time *t, int charge_uah, int full_uah)
 	return minutes > BAT_TIME_MOST_MINUTES ? BAT_TIME_UNKNOWN : (int)minutes;
 }
 
+/*
+ * Coulomb-integration fallback for ADSP battmgr firmwares whose BATT_CAPACITY lags for
+ * minutes under sustained discharge (proven on Garnet SM7435 115405.txt: capacity stayed
+ * 81%->80% while live current averaged ~1,323 mA for 13.2 min = ~292 mAh = ~6.8% of the
+ * learned 4,305 mAh full capacity, matching Android's 73% after reboot).
+ *
+ * Anchors to the firmware's own initial capacity, integrates live discharge current (uA)
+ * over elapsed time (ms) against learned full_uah, never exceeds firmware's raw reading
+ * if firmware moves lower, and resets cleanly when charging / not discharging.
+ */
+struct bat_coulomb {
+	int started;
+	int est_pct100;                 /* hundredths of a percent (0..10000) */
+	int last_raw_pct100;
+	long long drained_uams_rem;     /* fractional uA*ms remainder toward next 0.01% */
+	long long drained_uah_total;    /* cumulative uAh integrated while discharging */
+	unsigned long long last_ms;
+};
+
+static inline int
+bat_coulomb_update(struct bat_coulomb *c, int raw_pct100, int discharge_ua, int full_uah, int status, unsigned long long now_ms)
+{
+	if (raw_pct100 < 0) raw_pct100 = 0;
+	if (raw_pct100 > 10000) raw_pct100 = 10000;
+
+	/* Not discharging, or no learned full capacity: follow firmware directly and reset accumulator. */
+	if (status != 2 || full_uah <= 100000 || discharge_ua <= 0 || discharge_ua > BAT_MOST_MA * 1000) {
+		c->started = 1;
+		c->est_pct100 = raw_pct100;
+		c->last_raw_pct100 = raw_pct100;
+		c->drained_uams_rem = 0;
+		c->drained_uah_total = 0;
+		c->last_ms = now_ms;
+		return c->est_pct100;
+	}
+	if (!c->started) {
+		c->started = 1;
+		c->est_pct100 = raw_pct100;
+		c->last_raw_pct100 = raw_pct100;
+		c->drained_uams_rem = 0;
+		c->drained_uah_total = 0;
+		c->last_ms = now_ms;
+		return c->est_pct100;
+	}
+	if (now_ms > c->last_ms) {
+		unsigned long long dt_ms = now_ms - c->last_ms;
+
+		if (dt_ms > 60000ull) {
+			dt_ms = 60000ull;       /* cap gap so a stall/sleep never wipes SOC */
+		}
+		/* 0.01% of full_uah = full_uah / 10000 uAh = full_uah * 360 uA*ms */
+		long long step_uams = (long long)full_uah * 360ll;
+		long long add_uams = (long long)discharge_ua * (long long)dt_ms;
+
+		c->drained_uams_rem += add_uams;
+		c->drained_uah_total += add_uams / 3600000ll;
+		if (step_uams > 0 && c->drained_uams_rem >= step_uams) {
+			long long drop = c->drained_uams_rem / step_uams;
+
+			c->drained_uams_rem -= drop * step_uams;
+			c->est_pct100 -= (int)drop;
+			if (c->est_pct100 < 0) {
+				c->est_pct100 = 0;
+			}
+		}
+		c->last_ms = now_ms;
+	}
+	/* If firmware itself dropped lower than our estimate, trust the lower reading. */
+	if (raw_pct100 < c->est_pct100) {
+		c->est_pct100 = raw_pct100;
+		c->drained_uams_rem = 0;
+	}
+	c->last_raw_pct100 = raw_pct100;
+	return c->est_pct100;
+}
+
 #endif /* HAKIOS_BATTERY_CORE_H */

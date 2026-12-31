@@ -2191,8 +2191,30 @@ static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) w
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
 static thread_t link_thread_is;
 
+/* The name service's side: our servers, told of on hello and on lookup (servreg locator, matching mpss.c). */
+static struct {
+	uint32_t service, instance, port;
+} our_servers[1];
+static void qrtr_announce(uint32_t node, unsigned server, bool end);
+static void qrtr_announce_all(uint32_t node);
+static void servreg_start(void);
+static void servreg_stop(void);
+
+/* Cross-DSP QRTR bridge queue (MPSS node 0 -> ADSP node 5), drained non-blockingly by link_thread. */
+#define QRTR_BRIDGE_MAX_QUEUED  128u
+struct qrtr_bridge_item {
+	struct qrtr_bridge_item *next;
+	struct hakios_qrtr_bridge_pkt hdr;
+	uint8_t data[];
+};
+static LCK_MTX_DECLARE(qrtr_bridge_lock, &adsp_lock_group);
+static struct qrtr_bridge_item *qrtr_bridge_head, *qrtr_bridge_tail;
+static uint32_t qrtr_bridge_queued, qrtr_bridge_enq, qrtr_bridge_sent, qrtr_bridge_rx_fwd;
+static uint32_t qrtr_bridge_drop_down, qrtr_bridge_drop_full, qrtr_bridge_ctrl_fwd, qrtr_bridge_data_log;
+
 static int
-qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
+qrtr_out_packet_raw(uint32_t type, uint32_t from_node, uint32_t from_port, uint32_t confirm,
+    uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
 {
 	uint32_t padded = (length + 3) & ~3u;
 	struct qrtr_header *packet;
@@ -2207,8 +2229,9 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	}
 	packet->version = 1;
 	packet->type = type;
-	packet->from_node = QRTR_US;
+	packet->from_node = from_node;
 	packet->from_port = from_port;
+	packet->confirm = confirm;
 	packet->size = length;
 	packet->to_node = to_node;
 	packet->to_port = to_port;
@@ -2217,6 +2240,229 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
+}
+
+static int
+qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
+{
+	return qrtr_out_packet_raw(type, QRTR_US, from_port, 0, to_node, to_port, data, length);
+}
+
+static bool
+qrtr_glink_intent_ready(uint32_t packet_len)
+{
+	struct glink_channel *channel = &glink.channel[CHANNEL_QRTR];
+	bool ready = false;
+
+	lck_mtx_lock(&glink_lock);
+	if (glink.up && !glink.given_up && channel->open && glink_room() >= 16u + ((packet_len + 7u) & ~7u)) {
+		for (unsigned i = 0; i < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); i++) {
+			if (channel->their_intents[i].there && !channel->their_intents[i].in_use &&
+			    channel->their_intents[i].size >= packet_len) {
+				ready = true;
+				break;
+			}
+		}
+		if (!ready && channel->request_answered) {
+			channel->request_answered = false;
+			channel->request_granted = false;
+			glink_say(GLINK_INTENT_REQUEST, channel->ours, packet_len, NULL, 0);
+		}
+	}
+	lck_mtx_unlock(&glink_lock);
+	return ready;
+}
+
+int
+hakios_adsp_qrtr_forward(const struct hakios_qrtr_bridge_pkt *hdr, const void *data)
+{
+	struct qrtr_bridge_item *item;
+
+	if (hdr == NULL || data == NULL || hdr->size == 0 || hdr->size > HAKIOS_QRTR_MAX) {
+		return EINVAL;
+	}
+	if (!glink.channel[CHANNEL_QRTR].open || qrtr_hello_answered == 0) {
+		qrtr_bridge_drop_down++;
+		return ENOTCONN;
+	}
+	lck_mtx_lock(&qrtr_bridge_lock);
+	if (qrtr_bridge_queued >= QRTR_BRIDGE_MAX_QUEUED) {
+		qrtr_bridge_drop_full++;
+		lck_mtx_unlock(&qrtr_bridge_lock);
+		return ENOBUFS;
+	}
+	lck_mtx_unlock(&qrtr_bridge_lock);
+	item = kalloc_data(sizeof(*item) + hdr->size, Z_WAITOK);
+	if (item == NULL) {
+		return ENOMEM;
+	}
+	item->next = NULL;
+	item->hdr = *hdr;
+	memcpy(item->data, data, hdr->size);
+	lck_mtx_lock(&qrtr_bridge_lock);
+	if (qrtr_bridge_tail != NULL) {
+		qrtr_bridge_tail->next = item;
+	} else {
+		qrtr_bridge_head = item;
+	}
+	qrtr_bridge_tail = item;
+	qrtr_bridge_queued++;
+	qrtr_bridge_enq++;
+	lck_mtx_unlock(&qrtr_bridge_lock);
+	return 0;
+}
+
+static void
+qrtr_bridge_drain(void)
+{
+	for (unsigned n = 0; n < 16u; n++) {
+		struct qrtr_bridge_item *item;
+		uint32_t wire_len;
+
+		lck_mtx_lock(&qrtr_bridge_lock);
+		item = qrtr_bridge_head;
+		lck_mtx_unlock(&qrtr_bridge_lock);
+		if (item == NULL) {
+			break;
+		}
+		wire_len = (uint32_t)sizeof(struct qrtr_header) + ((item->hdr.size + 3u) & ~3u);
+		if (!qrtr_glink_intent_ready(wire_len)) {
+			break;
+		}
+		lck_mtx_lock(&qrtr_bridge_lock);
+		item = qrtr_bridge_head;
+		if (item != NULL) {
+			qrtr_bridge_head = item->next;
+			if (qrtr_bridge_head == NULL) {
+				qrtr_bridge_tail = NULL;
+			}
+			if (qrtr_bridge_queued > 0) {
+				qrtr_bridge_queued--;
+			}
+		}
+		lck_mtx_unlock(&qrtr_bridge_lock);
+		if (item == NULL) {
+			break;
+		}
+		if (qrtr_out_packet_raw(item->hdr.type, item->hdr.from_node, item->hdr.from_port,
+		    item->hdr.confirm, item->hdr.to_node, item->hdr.to_port, item->data, item->hdr.size) == 0) {
+			qrtr_bridge_sent++;
+		}
+		kfree_data(item, sizeof(*item) + item->hdr.size);
+	}
+}
+
+static void
+qrtr_bridge_flush(void)
+{
+	struct qrtr_bridge_item *item;
+
+	lck_mtx_lock(&qrtr_bridge_lock);
+	while ((item = qrtr_bridge_head) != NULL) {
+		qrtr_bridge_head = item->next;
+		kfree_data(item, sizeof(*item) + item->hdr.size);
+	}
+	qrtr_bridge_tail = NULL;
+	qrtr_bridge_queued = 0;
+	lck_mtx_unlock(&qrtr_bridge_lock);
+}
+
+unsigned
+hakios_adsp_qrtr_replay_servers(uint32_t to_node)
+{
+	struct {
+		uint32_t service, instance, node, port;
+	} snap[64];
+	unsigned count = 0, sent = 0;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]) && count < 64u; i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].node != to_node && qrtr_servers[i].node != QRTR_US) {
+			snap[count].service = qrtr_servers[i].service;
+			snap[count].instance = qrtr_servers[i].instance;
+			snap[count].node = qrtr_servers[i].node;
+			snap[count].port = qrtr_servers[i].port;
+			count++;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	for (unsigned i = 0; i < count; i++) {
+		struct qrtr_control ctrl = {
+			.command = QRTR_NEW_SERVER,
+			.words = { snap[i].service, snap[i].instance, snap[i].node, snap[i].port },
+		};
+		struct hakios_qrtr_bridge_pkt bpkt = {
+			.type = QRTR_NEW_SERVER,
+			.from_node = QRTR_US,
+			.from_port = QRTR_CONTROL,
+			.confirm = 0,
+			.to_node = to_node,
+			.to_port = QRTR_CONTROL,
+			.size = sizeof(ctrl),
+		};
+		if (hakios_mpss_qrtr_forward(&bpkt, &ctrl) == 0) {
+			sent++;
+		}
+	}
+	return sent;
+}
+
+unsigned
+hakios_adsp_qrtr_lookup_servers(uint32_t to_node, uint32_t service, uint32_t instance)
+{
+	struct {
+		uint32_t service, instance, node, port;
+	} snap[64];
+	unsigned count = 0, sent = 0;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]) && count < 64u; i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].node != to_node &&
+		    (service == 0 || qrtr_servers[i].service == service) &&
+		    (instance == 0 || qrtr_servers[i].instance == instance)) {
+			snap[count].service = qrtr_servers[i].service;
+			snap[count].instance = qrtr_servers[i].instance;
+			snap[count].node = qrtr_servers[i].node;
+			snap[count].port = qrtr_servers[i].port;
+			count++;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	for (unsigned i = 0; i < count; i++) {
+		struct qrtr_control ctrl = {
+			.command = QRTR_NEW_SERVER,
+			.words = { snap[i].service, snap[i].instance, snap[i].node, snap[i].port },
+		};
+		struct hakios_qrtr_bridge_pkt bpkt = {
+			.type = QRTR_NEW_SERVER,
+			.from_node = QRTR_US,
+			.from_port = QRTR_CONTROL,
+			.confirm = 0,
+			.to_node = to_node,
+			.to_port = QRTR_CONTROL,
+			.size = sizeof(ctrl),
+		};
+		if (hakios_mpss_qrtr_forward(&bpkt, &ctrl) == 0) {
+			sent++;
+		}
+	}
+	return sent;
+}
+
+void
+hakios_adsp_qrtr_bridge_stats(const char *tag)
+{
+	unsigned n_svcs = 0;
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there) {
+			n_svcs++;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	tell("adsp: qrtr-bridge[%s]: svcs=%u enq=%u sent=%u queued=%u rx_fwd=%u ctrl_fwd=%u drop_down=%u drop_full=%u\n",
+	    tag ? tag : "?", n_svcs, qrtr_bridge_enq, qrtr_bridge_sent, qrtr_bridge_queued,
+	    qrtr_bridge_rx_fwd, qrtr_bridge_ctrl_fwd, qrtr_bridge_drop_down, qrtr_bridge_drop_full);
 }
 
 static bool
@@ -2273,9 +2519,17 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		qrtr_hello_answered = opening;
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
-		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		qrtr_announce_all(header->from_node);   /* (the name service's part: what we offer) */
+		{
+			unsigned replayed = hakios_mpss_qrtr_replay_servers(header->from_node);
+			tell("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s (bridged %u MPSS servers)\n",
+			    header->from_node, error == 0 ? "SENT" : "NOT SENT", replayed);
+		}
 		break;
 	case QRTR_NEW_SERVER:
+		if (control->words[0] == 0 && control->words[2] == 0 && control->words[3] == 0) {
+			break;
+		}
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
@@ -2294,37 +2548,112 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].port = control->words[3];
 		}
 		lck_mtx_unlock(&qrtr_lock);
-		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
+		tell("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
+		if (control->words[2] == header->from_node) {
+			struct hakios_qrtr_bridge_pkt bpkt = {
+				.type = QRTR_NEW_SERVER,
+				.from_node = QRTR_US,
+				.from_port = QRTR_CONTROL,
+				.confirm = 0,
+				.to_node = HAKIOS_QRTR_NODE_MPSS,
+				.to_port = QRTR_CONTROL,
+				.size = sizeof(*control),
+			};
+			if (hakios_mpss_qrtr_forward(&bpkt, control) == 0) {
+				qrtr_bridge_ctrl_fwd++;
+			}
+		}
 		break;
 	case QRTR_DEL_SERVER:
 	case QRTR_BYE:
 		if (control->command == QRTR_BYE) {
-			printf("adsp: qrtr: BYE from node %u\n", header->from_node);
+			tell("adsp: qrtr: BYE from node %u\n", header->from_node);
 		}
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			bool gone;
+			uint32_t svc = 0, inst = 0, nd = 0, pt = 0;
 
 			lck_mtx_lock(&qrtr_lock);
 			gone = qrtr_servers[i].there && (control->command == QRTR_BYE ? qrtr_servers[i].node == header->from_node :
 			    qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]);
-			qrtr_servers[i].there = qrtr_servers[i].there && !gone;
+			if (gone) {
+				svc = qrtr_servers[i].service;
+				inst = qrtr_servers[i].instance;
+				nd = qrtr_servers[i].node;
+				pt = qrtr_servers[i].port;
+				qrtr_servers[i].there = false;
+			}
 			lck_mtx_unlock(&qrtr_lock);
 			if (gone) {
-				printf("adsp: qrtr: service %u at node %u port %u has gone\n", qrtr_servers[i].service, qrtr_servers[i].node,
-				    qrtr_servers[i].port);
-				qrtr_tell(qrtr_servers[i].service, qrtr_servers[i].instance, qrtr_servers[i].node, qrtr_servers[i].port, false);
+				tell("adsp: qrtr: service %u at node %u port %u has gone\n", svc, nd, pt);
+				qrtr_tell(svc, inst, nd, pt, false);
+				if (nd == header->from_node) {
+					struct qrtr_control del = { .command = QRTR_DEL_SERVER, .words = { svc, inst, nd, pt } };
+					struct hakios_qrtr_bridge_pkt bpkt = {
+						.type = QRTR_DEL_SERVER,
+						.from_node = QRTR_US,
+						.from_port = QRTR_CONTROL,
+						.confirm = 0,
+						.to_node = HAKIOS_QRTR_NODE_MPSS,
+						.to_port = QRTR_CONTROL,
+						.size = sizeof(del),
+					};
+					(void)hakios_mpss_qrtr_forward(&bpkt, &del);
+				}
 			}
 		}
 		break;
-	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none */
-		if (qrtr_lookups++ < 16) {
-			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
-			    control->words[0], control->words[1]);
+	case QRTR_DEL_CLIENT:
+		if (control->words[0] == header->from_node) {
+			struct hakios_qrtr_bridge_pkt bpkt = {
+				.type = QRTR_DEL_CLIENT,
+				.from_node = QRTR_US,
+				.from_port = QRTR_CONTROL,
+				.confirm = 0,
+				.to_node = HAKIOS_QRTR_NODE_MPSS,
+				.to_port = QRTR_CONTROL,
+				.size = sizeof(*control),
+			};
+			(void)hakios_mpss_qrtr_forward(&bpkt, control);
 		}
 		break;
+	case QRTR_NEW_LOOKUP: {
+		/* the DSP looks for a service: ours + bridged MPSS servers that match, then the empty terminator */
+		unsigned matches = 0, bridged = 0;
+
+		for (unsigned i = 0; i < sizeof(our_servers) / sizeof(our_servers[0]); i++) {
+			if (our_servers[i].port != 0 && (control->words[0] == 0 || our_servers[i].service == control->words[0]) &&
+			    (control->words[1] == 0 || our_servers[i].instance == control->words[1])) {
+				qrtr_announce(header->from_node, i, false);
+				matches++;
+			}
+		}
+		bridged = hakios_mpss_qrtr_lookup_servers(header->from_node, control->words[0], control->words[1]);
+		if (bridged > 0) {
+			struct qrtr_control end = { .command = QRTR_NEW_SERVER };
+			struct hakios_qrtr_bridge_pkt epkt = {
+				.type = QRTR_NEW_SERVER,
+				.from_node = QRTR_US,
+				.from_port = QRTR_CONTROL,
+				.confirm = 0,
+				.to_node = header->from_node,
+				.to_port = QRTR_CONTROL,
+				.size = sizeof(end),
+			};
+			if (hakios_adsp_qrtr_forward(&epkt, &end) != 0) {
+				qrtr_announce(header->from_node, 0, true);
+			}
+		} else {
+			qrtr_announce(header->from_node, 0, true);
+		}
+		if (qrtr_lookups++ < 32) {
+			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: %u of ours + %u bridged\n", control->words[0],
+			    control->words[0], control->words[1], matches, bridged);
+		}
+		break;
+	}
 	default:
 		break;
 	}
@@ -2353,6 +2682,36 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (qrtr_peer == 0) {
 		qrtr_peer = header.from_node;
 	}
+	/* Cross-DSP forwarding (ADSP node 5 -> MPSS node 0): preserve from_node and confirm flag end-to-end! */
+	if ((header.type == QRTR_DATA || header.type == QRTR_RESUME_TX) && header.to_node != QRTR_US) {
+		if (header.to_node == HAKIOS_QRTR_NODE_MPSS) {
+			struct hakios_qrtr_bridge_pkt bpkt = {
+				.type = header.type,
+				.from_node = header.from_node,
+				.from_port = header.from_port,
+				.confirm = header.confirm,
+				.to_node = header.to_node,
+				.to_port = header.to_port,
+				.size = header.size,
+			};
+			int ferr = hakios_mpss_qrtr_forward(&bpkt, data + at);
+			if (ferr == 0) {
+				qrtr_bridge_rx_fwd++;
+			}
+			if (qrtr_bridge_data_log++ < 32u) {
+				const uint8_t *p = data + at;
+				tell("adsp: qrtr-bridge: %s %u:%u -> %u:%u len=%u cf=%u err=%d [%02x %02x %02x %02x %02x %02x %02x %02x]\n",
+				    header.type == QRTR_DATA ? "DATA" : "RESUME_TX",
+				    header.from_node, header.from_port, header.to_node, header.to_port,
+				    header.size, header.confirm, ferr,
+				    header.size > 0 ? p[0] : 0, header.size > 1 ? p[1] : 0,
+				    header.size > 2 ? p[2] : 0, header.size > 3 ? p[3] : 0,
+				    header.size > 4 ? p[4] : 0, header.size > 5 ? p[5] : 0,
+				    header.size > 6 ? p[6] : 0, header.size > 7 ? p[7] : 0);
+			}
+		}
+		return;
+	}
 	if (header.type == QRTR_RESUME_TX) {
 		return;
 	}
@@ -2362,7 +2721,8 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
 	}
 	if (header.to_port == QRTR_CONTROL || header.type == QRTR_HELLO || header.type == QRTR_BYE ||
-	    header.type == QRTR_NEW_SERVER || header.type == QRTR_DEL_SERVER || header.type == QRTR_NEW_LOOKUP) {
+	    header.type == QRTR_NEW_SERVER || header.type == QRTR_DEL_SERVER || header.type == QRTR_DEL_CLIENT ||
+	    header.type == QRTR_NEW_LOOKUP) {
 		struct qrtr_control control = { 0 };
 
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
@@ -2494,6 +2854,298 @@ const struct hakios_qrtr_ops *
 hakios_adsp_qrtr(void)
 {
 	return glink.channel[CHANNEL_QRTR].open ? &qrtr_ops : NULL;
+}
+
+/* Our service announced to a node (its control port): a "new server", or the empty one that ends an answer to a lookup. */
+static void
+qrtr_announce(uint32_t node, unsigned server, bool end)
+{
+	struct qrtr_control packet = { .command = QRTR_NEW_SERVER };
+
+	if (!end) {
+		packet.words[0] = our_servers[server].service;
+		packet.words[1] = our_servers[server].instance;
+		packet.words[2] = QRTR_US;
+		packet.words[3] = our_servers[server].port;
+	}
+	qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &packet, sizeof(packet));
+}
+
+static void
+qrtr_announce_all(uint32_t node)
+{
+	for (unsigned i = 0; i < sizeof(our_servers) / sizeof(our_servers[0]); i++) {
+		if (our_servers[i].port != 0) {
+			qrtr_announce(node, i, false);
+		}
+	}
+}
+
+/* ---- the service registry's locator (pd-mapper, QMI service 64, instance 257) ------------------------ */
+
+/*
+ * On stock Android, pd-mapper runs on APPS (node 1) and serves QMI SERVREG_LOC (service 64, instance 257)
+ * to every DSP (both MPSS node 0 and ADSP node 5). Without this on ADSP's QRTR link, ADSP's audio_pd
+ * (VCPM / servreg_mon) can never resolve "tms/servreg" -> msm/modem/root_pd (instance 180) to subscribe
+ * to MPSS's PDR UP state, leaving voice-call audio paths silent even when SSCTL notices succeed.
+ */
+#define ADSP_QMI_REQUEST        0
+#define ADSP_QMI_RESPONSE       2
+#define ADSP_QMI_RESULT_FAILURE 1
+#define ADSP_QMI_ERR_MALFORMED  1
+#define SERVREG_SERVICE         64
+#define SERVREG_INSTANCE        257
+#define SERVREG_GET_DOMAIN_LIST 0x21
+#define SERVREG_PFR             0x24
+
+static struct {
+	char service[48];                       /* provider/service */
+	char domain[48];                        /* soc/domain/subdomain */
+	uint32_t instance;
+} servreg_map[32];
+static unsigned servreg_maps;
+static uint32_t servreg_requests;
+static struct hakios_qrtr_port *servreg_port;
+
+static const uint8_t *
+adsp_qmi_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
+{
+	for (size_t at = 7; at + 3 <= length;) {
+		uint16_t n = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+		if (at + 3 + n > length) {
+			return NULL;
+		}
+		if (m[at] == type) {
+			*size = n;
+			return m + at + 3;
+		}
+		at += 3 + n;
+	}
+	return NULL;
+}
+
+static const char *
+adsp_jsn_string(const char *from, const char *end, const char *key, char *out, size_t out_size)
+{
+	char quoted[48];
+	size_t qlen;
+	const char *at = NULL;
+
+	snprintf(quoted, sizeof(quoted), "\"%s\"", key);
+	qlen = strlen(quoted);
+	for (const char *p = from; p + qlen <= end; p++) {
+		if (memcmp(p, quoted, qlen) == 0) {
+			at = p + qlen;
+			break;
+		}
+	}
+	if (at == NULL) {
+		return NULL;
+	}
+	while (at < end && (*at == ':' || *at == ' ' || *at == '\t' || *at == '\n' || *at == '\r')) {
+		at++;
+	}
+	if (at >= end) {
+		return NULL;
+	}
+	if (*at == '"') {
+		const char *close = at + 1;
+
+		while (close < end && *close != '"') {
+			close++;
+		}
+		if (close >= end) {
+			return NULL;
+		}
+		snprintf(out, out_size, "%.*s", (int)(close - at - 1), at + 1);
+		return close + 1;
+	}
+	{
+		const char *close = at;
+
+		while (close < end && ((*close >= '0' && *close <= '9') || *close == '-')) {
+			close++;
+		}
+		snprintf(out, out_size, "%.*s", (int)(close - at), at);
+		return close;
+	}
+}
+
+static void
+servreg_add(const char *service, const char *domain, uint32_t instance)
+{
+	for (unsigned i = 0; i < servreg_maps; i++) {
+		if (strcmp(servreg_map[i].service, service) == 0 && strcmp(servreg_map[i].domain, domain) == 0) {
+			return;
+		}
+	}
+	if (servreg_maps < sizeof(servreg_map) / sizeof(servreg_map[0])) {
+		strlcpy(servreg_map[servreg_maps].service, service, sizeof(servreg_map[0].service));
+		strlcpy(servreg_map[servreg_maps].domain, domain, sizeof(servreg_map[0].domain));
+		servreg_map[servreg_maps].instance = instance;
+		servreg_maps++;
+	}
+}
+
+static void
+servreg_load(void)
+{
+	static const char *const files[] = { "modemr.jsn", "adspr.jsn", "adsps.jsn", "adspua.jsn", "battmgr.jsn", "cdspr.jsn", "wpssr.jsn" };
+
+	servreg_maps = 0;
+	for (unsigned f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+		char name[64], soc[24], domain[24], subdomain[24], instance[16], provider[24], service[24], full[48], svc[48];
+		uint64_t size = 0;
+		const uint8_t *data;
+		const char *text, *end, *at;
+
+		snprintf(name, sizeof(name), "image/%s", files[f]);
+		data = hakios_adsp_fw_file(name, &size);
+		if (data == NULL) {
+			continue;
+		}
+		text = (const char *)data;
+		end = text + size;
+		if (adsp_jsn_string(text, end, "soc", soc, sizeof(soc)) == NULL ||
+		    adsp_jsn_string(text, end, "domain", domain, sizeof(domain)) == NULL ||
+		    adsp_jsn_string(text, end, "subdomain", subdomain, sizeof(subdomain)) == NULL ||
+		    adsp_jsn_string(text, end, "qmi_instance_id", instance, sizeof(instance)) == NULL) {
+			hakios_adsp_fw_free(data, size);
+			continue;
+		}
+		snprintf(full, sizeof(full), "%s/%s/%s", soc, domain, subdomain);
+		at = text;
+		while ((at = adsp_jsn_string(at, end, "provider", provider, sizeof(provider))) != NULL &&
+		    adsp_jsn_string(at, end, "service", service, sizeof(service)) != NULL) {
+			snprintf(svc, sizeof(svc), "%s/%s", provider, service);
+			servreg_add(svc, full, (uint32_t)strtoul(instance, NULL, 10));
+		}
+		hakios_adsp_fw_free(data, size);
+	}
+	if (hakios_board_has(HAKIOS_HAS_ADSP) && hakios_board()->speaker.sound_lpaif != 0) {
+		/*
+		 * Garnet firmware_mnt/image/{modemr,adspua,adspr,adsps}.jsn fallback when .jsn files
+		 * are absent from the boot image: gives ADSP both MPSS's root_pd (instance 180) and
+		 * ADSP's own audio_pd/root_pd/sensor_pd (instance 74) for PDR servreg discovery.
+		 */
+		servreg_add("tms/servreg", "msm/modem/root_pd", 180u);
+		servreg_add("gps/gps_service", "msm/modem/root_pd", 180u);
+		servreg_add("avs/audio", "msm/adsp/audio_pd", 74u);
+		servreg_add("tms/servreg", "msm/adsp/audio_pd", 74u);
+		servreg_add("tms/servreg", "msm/adsp/root_pd", 74u);
+		servreg_add("tms/servreg", "msm/adsp/sensor_pd", 74u);
+	}
+	printf("adsp: servreg: %u services loaded\n", servreg_maps);
+}
+
+static void
+servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data, *value;
+	uint8_t answer[512];
+	uint16_t message, size = 0;
+	unsigned at = 7 + 7, found = 0;
+	char wanted[64] = "";
+
+	if (length < 7 || m[0] != ADSP_QMI_REQUEST) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	servreg_requests++;
+	bzero(answer, sizeof(answer));
+	answer[0] = ADSP_QMI_RESPONSE;
+	answer[1] = m[1];
+	answer[2] = m[2];
+	answer[3] = m[3];
+	answer[4] = m[4];
+	answer[7] = 2;                          /* result: success */
+	answer[8] = 4;
+	if (message == SERVREG_GET_DOMAIN_LIST) {
+		value = adsp_qmi_tlv(m, length, 1, &size);
+		if (value != NULL) {
+			snprintf(wanted, sizeof(wanted), "%.*s", (int)(size < 63 ? size : 63), (const char *)value);
+		}
+		for (unsigned i = 0; i < servreg_maps; i++) {
+			found += strcmp(servreg_map[i].service, wanted) == 0;
+		}
+		answer[at++] = 0x10;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = (uint8_t)found;
+		answer[at++] = (uint8_t)(found >> 8);
+		answer[at++] = 0x11;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = 1;
+		answer[at++] = 0;
+		if (found != 0) {
+			unsigned list = at;
+
+			answer[at++] = 0x12;
+			at += 2;                /* the length, filled in below */
+			answer[at++] = (uint8_t)found;
+			for (unsigned i = 0; i < servreg_maps && at + 64 < sizeof(answer); i++) {
+				size_t dlen;
+
+				if (strcmp(servreg_map[i].service, wanted) != 0) {
+					continue;
+				}
+				dlen = strlen(servreg_map[i].domain);
+				answer[at++] = (uint8_t)dlen;
+				memcpy(answer + at, servreg_map[i].domain, dlen);
+				at += (unsigned)dlen;
+				for (unsigned b = 0; b < 4; b++) {
+					answer[at++] = (uint8_t)(servreg_map[i].instance >> (8 * b));
+				}
+				answer[at++] = 0;       /* no service data */
+				at += 4;
+			}
+			answer[list + 1] = (uint8_t)(at - list - 3);
+			answer[list + 2] = (uint8_t)((at - list - 3) >> 8);
+		}
+		tell("adsp: servreg: the DSP asks where \"%s\" is: %u domain%s\n",
+		    printable(wanted, sizeof(wanted), wanted, sizeof(wanted)), found, found == 1 ? "" : "s");
+	} else if (message == SERVREG_PFR) {
+		value = adsp_qmi_tlv(m, length, 1, &size);
+		tell("adsp: servreg: the DSP reports a failure of \"%s\"\n",
+		    printable(wanted, sizeof(wanted), value ? (const void *)value : "", value ? size : 0));
+	} else {
+		tell("adsp: servreg: a request this does not know (%#x)\n", message);
+		answer[10] = ADSP_QMI_RESULT_FAILURE;
+		answer[12] = ADSP_QMI_ERR_MALFORMED;
+	}
+	answer[5] = (uint8_t)(at - 7);
+	answer[6] = (uint8_t)((at - 7) >> 8);
+	qrtr_send(servreg_port, node, port, answer, at);
+}
+
+static void
+servreg_start(void)
+{
+	if (servreg_maps == 0) {
+		servreg_load();
+	}
+	if (servreg_port == NULL) {
+		servreg_port = qrtr_open(servreg_receive, NULL, NULL);
+	}
+	if (servreg_port != NULL) {
+		our_servers[0].service = SERVREG_SERVICE;
+		our_servers[0].instance = SERVREG_INSTANCE;
+		our_servers[0].port = servreg_port->number;
+	}
+}
+
+static void
+servreg_stop(void)
+{
+	for (unsigned i = 0; i < sizeof(our_servers) / sizeof(our_servers[0]); i++) {
+		our_servers[i].port = 0;
+	}
+	if (servreg_port != NULL) {
+		qrtr_close(servreg_port);
+		servreg_port = NULL;
+	}
 }
 
 /* FastRPC's channel, for board/fastrpc.c: whether it is open both ways, and one message on it (may sleep). */
@@ -2728,6 +3380,81 @@ struct gpr_header {
 static bool adsp_is_gpr;
 static hakios_gpr_events_t gpr_events;
 static hakios_gpr_events_t gpr_events_second;
+static uint32_t gpr_rx_total, gpr_tx_total, gpr_accepted_cnt;
+static uint32_t gpr_unsol_total, gpr_unsol_vcpm, gpr_unsol_rx, gpr_unsol_tx, gpr_unsol_other;
+static uint32_t gpr_last_unsol_src, gpr_last_unsol_dst, gpr_last_unsol_op, gpr_last_unsol_tok;
+
+void
+hakios_adsp_gpr_stats(const char *tag)
+{
+	tell("adsp: gpr stats[%s]: tx=%u rx=%u accepted=%u unsol=%u (vcpm=%u rx=%u tx=%u other=%u) last=%#x->%#x op=%#x tok=%#x\n",
+	    tag ? tag : "?", gpr_tx_total, gpr_rx_total, gpr_accepted_cnt, gpr_unsol_total,
+	    gpr_unsol_vcpm, gpr_unsol_rx, gpr_unsol_tx, gpr_unsol_other,
+	    gpr_last_unsol_src, gpr_last_unsol_dst, gpr_last_unsol_op, gpr_last_unsol_tok);
+}
+
+static bool
+smem_host_accessible(uint16_t host0, uint16_t host1)
+{
+	return host0 == SMEM_US || host1 == SMEM_US ||
+	    (host0 == SMEM_GLOBAL && host1 == SMEM_GLOBAL);
+}
+
+/*
+ * Read-only SMEM $TOC telemetry: dumps the partition directory once and NEVER reads
+ * partition headers or items belonging solely to remote DSPs (e.g. (1,2) MPSS<->ADSP,
+ * which excludes APPS host SMEM_US=0 and triggers a hardware XPU SError on Garnet).
+ */
+void
+hakios_adsp_smem_cross_dsp_telemetry(const char *tag)
+{
+	static bool toc_dumped;
+	struct hakios_smem area = smem_area();
+	struct smem_table table;
+	uint32_t table_at;
+	unsigned ap_parts = 0, skipped_parts = 0;
+
+	if (area.at == NULL || area.size < SMEM_TABLE_SIZE) {
+		tell("adsp: smem-toc[%s]: SMEM not mapped\n", tag ? tag : "?");
+		return;
+	}
+	table_at = area.size - SMEM_TABLE_SIZE;
+	if (!hakios_smem_peek(&area, table_at, &table, sizeof(table)) ||
+	    memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
+	    table.count > SMEM_MOST_PARTITIONS ||
+	    sizeof(table) + (uint64_t)table.count * sizeof(struct smem_table_entry) > SMEM_TABLE_SIZE) {
+		tell("adsp: smem-toc[%s]: invalid $TOC\n", tag ? tag : "?");
+		return;
+	}
+	if (!toc_dumped) {
+		tell("adsp: smem $TOC: %u partitions\n", table.count);
+	}
+	for (uint32_t i = 0; i < table.count; i++) {
+		struct smem_table_entry e;
+		bool accessible;
+
+		if (!hakios_smem_peek(&area, table_at + sizeof(table) + i * sizeof(e), &e, sizeof(e)) ||
+		    e.size == 0) {
+			continue;
+		}
+		accessible = smem_host_accessible(e.host0, e.host1);
+		if (accessible) {
+			ap_parts++;
+		} else {
+			skipped_parts++;
+		}
+		if (!toc_dumped) {
+			tell("adsp: smem part[%u]: hosts=(%u,%u) off=%#x sz=%#x cl=%u%s\n",
+			    i, e.host0, e.host1, e.offset, e.size, e.cacheline,
+			    accessible ? "" : " (xpu-skip)");
+		}
+	}
+	if (!toc_dumped) {
+		toc_dumped = true;
+		tell("adsp: smem $TOC[%s]: %u entries (ap_accessible=%u, xpu_skipped=%u); private (1,2) MPSS<->ADSP skipped\n",
+		    tag ? tag : "?", table.count, ap_parts, skipped_parts);
+	}
+}
 
 bool
 hakios_adsp_is_gpr(void)
@@ -2760,19 +3487,50 @@ gpr_input(const uint8_t *data, uint32_t length)
 	uint32_t hdr_bytes, pkt_size, payload;
 
 	if (length < sizeof(header)) {
-		printf("adsp: gpr: %u bytes, no GPR packet\n", length);
+		tell("adsp: gpr: %u bytes, no GPR packet\n", length);
 		return;
 	}
 	memcpy(&header, data, sizeof(header));
 	hdr_bytes = ((header.version_hdr_pkt >> 4) & 0xfu) * 4u;
 	pkt_size = header.version_hdr_pkt >> 8;
 	if (hdr_bytes < sizeof(header) || hdr_bytes > length || pkt_size < hdr_bytes || pkt_size > length) {
-		printf("adsp: gpr: bad header (%u hdr, %u pkt, %u len): dropped\n", hdr_bytes, pkt_size, length);
+		tell("adsp: gpr: bad header (%u hdr, %u pkt, %u len): dropped\n", hdr_bytes, pkt_size, length);
 		return;
 	}
 	payload = pkt_size - hdr_bytes;
 	apr_in++;
-	if (header.token != __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE) || apr_waited_for == 0) {
+	gpr_rx_total++;
+	if (header.opcode == GPR_BASIC_EVT_ACCEPTED) {
+		gpr_accepted_cnt++;
+	}
+	bool is_unsol = (header.token == 0 || header.token != __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE));
+	if (is_unsol && !opcode_is_data_done(header.opcode) && header.opcode != GPR_BASIC_EVT_ACCEPTED) {
+		gpr_unsol_total++;
+		if (header.src_port == 4u || header.dest_port == 4u) {
+			gpr_unsol_vcpm++;
+		} else if (header.dest_port == 0x2012u || header.src_port == 0x2012u) {
+			gpr_unsol_rx++;
+		} else if (header.dest_port == 0x2013u || header.src_port == 0x2013u) {
+			gpr_unsol_tx++;
+		} else {
+			gpr_unsol_other++;
+		}
+		gpr_last_unsol_src = header.src_port;
+		gpr_last_unsol_dst = header.dest_port;
+		gpr_last_unsol_op = header.opcode;
+		gpr_last_unsol_tok = header.token;
+		if (gpr_unsol_total <= 16u) {
+			uint32_t w[4] = { 0, 0, 0, 0 };
+			uint32_t cp = payload < sizeof(w) ? payload : (uint32_t)sizeof(w);
+			if (cp != 0) {
+				memcpy(w, data + hdr_bytes, cp);
+			}
+			tell("adsp: gpr unsol #%u: %#x->%#x op=%#x tok=%#x len=%u w=%#x,%#x,%#x,%#x\n",
+			    gpr_unsol_total, header.src_port, header.dest_port, header.opcode,
+			    header.token, payload, w[0], w[1], w[2], w[3]);
+		}
+	}
+	if (is_unsol) {
 		uint32_t words[64];
 		uint32_t copy = payload < sizeof(words) ? payload : (uint32_t)sizeof(words);
 		hakios_gpr_events_t events = gpr_events;
@@ -2789,19 +3547,24 @@ gpr_input(const uint8_t *data, uint32_t length)
 			return;
 		}
 	}
-	if (apr_in <= 40 || opcode_is_data_done(header.opcode)) {
-		static uint32_t data_done_logged;
-		bool force = opcode_is_data_done(header.opcode) && data_done_logged < 3;
+	if (apr_in <= 40 || opcode_is_data_done(header.opcode) || is_unsol) {
+		static uint32_t data_done_logged, unsol_logged;
+		bool force_data = opcode_is_data_done(header.opcode) && data_done_logged < 3;
+		bool force_unsol = !opcode_is_data_done(header.opcode) && is_unsol && unsol_logged < 64;
 
-		if (apr_in <= 40 || force) {
-			uint32_t w[4] = { 0, 0, 0, 0 };
+		if (apr_in <= 40 || force_data || force_unsol) {
+			uint32_t w[8] = { 0 };
 
-			if (force) {
+			if (force_data) {
 				data_done_logged++;
+			} else if (force_unsol && apr_in > 40) {
+				unsol_logged++;
 			}
 			memcpy(w, data + hdr_bytes, payload < sizeof(w) ? payload : sizeof(w));
-			printf("adsp: gpr: < src %#x -> dst %#x: opcode %#x, token %#x, %u bytes: %#x %#x %#x %#x\n",
-			    header.src_port, header.dest_port, header.opcode, header.token, payload, w[0], w[1], w[2], w[3]);
+			/* Use tell() (not printf/say) so unsolicited voice GPR packets reach the dual-boot log after quiet=true! */
+			tell("adsp: gpr: < src %#x -> dst %#x: opcode %#x, token %#x, %u bytes: %#x %#x %#x %#x %#x %#x\n",
+			    header.src_port, header.dest_port, header.opcode, header.token, payload,
+			    w[0], w[1], w[2], w[3], w[4], w[5]);
 		}
 	}
 	if (header.opcode == GPR_BASIC_EVT_ACCEPTED) {
@@ -2825,14 +3588,47 @@ bool
 hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
     uint32_t ms, struct hakios_apr_answer *answer)
 {
-	uint8_t packet[sizeof(struct gpr_header) + 2048];
-	struct gpr_header *header = (struct gpr_header *)packet;
+	/* Sync GPR calls (GRAPH_OPEN on Garnet voice graphs: up to ~4.2 KB) use a lock-protected static
+	 * buffer to avoid large kernel stack frames; async (ms == 0) keeps a small 2 KB stack buffer. */
+	static uint8_t sync_packet[sizeof(struct gpr_header) + 6144];
+	uint8_t async_packet[sizeof(struct gpr_header) + 2048];
+	uint8_t *packet = ms == 0 ? async_packet : sync_packet;
+	struct gpr_header *header;
+	size_t max_payload = ms == 0 ? 2048u : 6144u;
 	bool answered = false;
 	int error;
 
-	if (length > sizeof(packet) - sizeof(*header) || !glink.channel[CHANNEL_GPR].open) {
+	if (length > max_payload || !glink.channel[CHANNEL_GPR].open) {
 		return false;
 	}
+	if (ms == 0) {
+		static uint32_t async_err_logged;
+
+		header = (struct gpr_header *)packet;
+		bzero(packet, sizeof(*header));
+		header->version_hdr_pkt = (GPR_HDR_WORDS << 4) | ((uint32_t)(sizeof(*header) + length) << 8);
+		header->domains = GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8);
+		header->src_port = src_port;
+		header->dest_port = dest_port;
+		header->opcode = opcode;
+		header->token = token;
+		if (length != 0) {
+			memcpy(packet + sizeof(*header), payload, length);
+		}
+		error = glink_send(&glink.channel[CHANNEL_GPR], packet, (uint32_t)sizeof(*header) + length);
+		if (error != 0 && async_err_logged < 3) {
+			async_err_logged++;
+			tell("adsp: gpr: > async opcode %#x to port %#x token %#x len %u: NOT SENT (%d)\n",
+			    opcode, dest_port, token, length, error);
+		}
+		if (error == 0) {
+			apr_out++;
+			gpr_tx_total++;
+		}
+		return error == 0;
+	}
+	lck_mtx_lock(&apr_lock);
+	header = (struct gpr_header *)packet;
 	bzero(packet, sizeof(*header));
 	header->version_hdr_pkt = (GPR_HDR_WORDS << 4) | ((uint32_t)(sizeof(*header) + length) << 8);
 	header->domains = GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8);
@@ -2842,20 +3638,6 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 	if (length != 0) {
 		memcpy(packet + sizeof(*header), payload, length);
 	}
-	if (ms == 0) {
-		static uint32_t async_err_logged;
-
-		header->token = token;
-		error = glink_send(&glink.channel[CHANNEL_GPR], packet, (uint32_t)sizeof(*header) + length);
-		if (error != 0 && async_err_logged < 3) {
-			async_err_logged++;
-			printf("adsp: gpr: > async opcode %#x to port %#x token %#x len %u: NOT SENT (%d)\n",
-			    opcode, dest_port, token, length, error);
-		}
-		apr_out += error == 0;
-		return error == 0;
-	}
-	lck_mtx_lock(&apr_lock);
 	if (token == 0) {
 		token = apr_next_token++;
 		if (apr_next_token >= 0x01000000u) {
@@ -2867,9 +3649,10 @@ hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t 
 	__atomic_store_n(&apr_waited_for, token, __ATOMIC_RELEASE);
 	error = glink_send(&glink.channel[CHANNEL_GPR], packet, (uint32_t)sizeof(*header) + length);
 	if (error != 0) {
-		printf("adsp: gpr: > opcode %#x to port %#x: NOT SENT (%d)\n", opcode, dest_port, error);
+		tell("adsp: gpr: > opcode %#x to port %#x: NOT SENT (%d)\n", opcode, dest_port, error);
 	} else {
 		apr_out++;
+		gpr_tx_total++;
 		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
 			if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE) && apr_answer.token == token) {
 				answered = true;
@@ -3074,15 +3857,19 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			charge = battmgr_charge_uah(charge);
-			if (usb) {
-				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
-			}
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
+			}
+			/* Garnet SM7435 ADSP reports BATT_CHG_COUNTER in mAh (e.g., 3375) while BATT_CHG_FULL is uAh (4305000). */
+			if (full > 100000u && charge > 0u && charge < 20000u) {
+				charge *= 1000u;
+			}
+			if (usb) {
+				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
@@ -3181,14 +3968,18 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	uint32_t quiet = 0;
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		bool active = false;
+
+		sleep_us(quiet < 20 ? 1000 : quiet < 40 ? 2000 : quiet < 80 ? 4000 : 8000);
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			active = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -3224,6 +4015,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			active = true;
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -3242,6 +4034,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		qrtr_bridge_drain();
+		quiet = active ? 0 : (quiet < 80 ? quiet + 1 : 80);
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -3261,6 +4055,7 @@ link_stop(void)
 		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
 		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
 	}
+	qrtr_bridge_flush();
 	lck_mtx_lock(&glink_lock);
 	glink.up = false;
 	for (unsigned c = 0; c < CHANNELS; c++) {
@@ -3274,6 +4069,7 @@ link_stop(void)
 		channel->last = NULL;
 	}
 	lck_mtx_unlock(&glink_lock);
+	servreg_stop();
 	lck_mtx_lock(&qrtr_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
 	lck_mtx_unlock(&qrtr_lock);
@@ -3337,6 +4133,7 @@ step_link(void)
 	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
 	    "from here on, every millisecond");
 	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
+	servreg_start();
 	lck_mtx_lock(&glink_lock);
 	glink.features = GLINK_INTENT_REUSE;
 	glink.agreed = glink.broken = glink.given_up = false;
@@ -3497,6 +4294,7 @@ hakios_adsp_stop(void)
 	battmgr_stop();
 	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
 	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+	hakios_voice_dsp_down();               /* any active voice-call graph first, before sound/mic teardown */
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
 	lck_mtx_lock(&dsp_lock);
@@ -3573,6 +4371,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+		hakios_voice_dsp_up();         /* (voice-call AudioReach graphs, board/voice.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */

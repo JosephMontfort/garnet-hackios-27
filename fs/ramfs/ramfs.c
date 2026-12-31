@@ -372,7 +372,7 @@ ramfs_page_alloc(bool wait)
 	bool shared = false;
 	void *page;
 	kern_return_t kr = KERN_NO_SPACE;
-	static _Atomic uint32_t private_spills, refusals;
+	static _Atomic uint32_t refusals;
 
 	lck_mtx_lock(&ramfs_slab_lock);
 	page = ramfs_slab_take(wait, &zero);
@@ -381,29 +381,14 @@ ramfs_page_alloc(bool wait)
 		kma_flags_t flags = KMA_PAGEABLE | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
 
 		/* a slab more: its memory is the VM's to give when touched, zero.
-		 * Split across DATA_SHARED (up to half), DATA, then DATA_SHARED (up to 3/4) so
-		 * ramfs cannot exhaust DATA_SHARED and trigger KERN_NO_SPACE / SIGBUS. */
+		 * XNU vm_kern.c forbids KMA_PAGEABLE | KMA_DATA (asserts at runtime), so keep
+		 * ramfs slabs pageable in DATA_SHARED up to 3/4 of the range and refuse cleanly
+		 * with NULL (ENOSPC) instead of panicking or wiring cold /private/var pages. */
 		slab = wait ? kalloc_type(struct ramfs_slab, Z_WAITOK | Z_ZERO | Z_NOFAIL) : kalloc_type(struct ramfs_slab, Z_NOWAIT | Z_ZERO);
 		if (slab == NULL) {
 			return NULL;
 		}
-		if (os_atomic_load(&ramfs_shared_pages, relaxed) < ramfs_shared_cap(2)) {
-			kr = kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
-			    flags | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
-			if (kr == KERN_SUCCESS) {
-				shared = true;
-			}
-		}
-		if (kr == KERN_NO_SPACE) {
-			if (os_atomic_inc(&private_spills, relaxed) == 1) {
-				printf("ramfs: files have half of the kernel's shared data range: slabs go to the private "
-				    "data range\n");
-				ramfs_say_ranges();
-			}
-			kr = kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
-			    flags | KMA_DATA, VM_KERN_MEMORY_FILE);
-		}
-		if (kr == KERN_NO_SPACE && os_atomic_load(&ramfs_shared_pages, relaxed) < ramfs_shared_cap(3)) {
+		if (os_atomic_load(&ramfs_shared_pages, relaxed) < ramfs_shared_cap(3)) {
 			kr = kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
 			    flags | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
 			if (kr == KERN_SUCCESS) {
@@ -413,9 +398,14 @@ ramfs_page_alloc(bool wait)
 		if (kr != KERN_SUCCESS) {
 			uint32_t n = os_atomic_inc(&refusals, relaxed);
 
+			if (n == 1) {
+				ramfs_say_ranges();
+			}
 			if ((n & (n - 1)) == 0) {
-				printf("ramfs: kmem_alloc refused a slab (%u total): kern_return %d, waiting %d, free pages %u\n",
-				    n, kr, wait, vm_page_free_count);
+				printf("ramfs: kmem_alloc refused a slab (%u total): kern_return %d, waiting %d, free pages %u, shared %llu/%llu MB\n",
+				    n, kr, wait, vm_page_free_count,
+				    (unsigned long long)((os_atomic_load(&ramfs_shared_pages, relaxed) * PAGE_SIZE) >> 20),
+				    (unsigned long long)((ramfs_shared_cap(3) * PAGE_SIZE) >> 20));
 			}
 			kfree_type(struct ramfs_slab, slab);
 			return NULL;

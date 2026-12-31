@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- copied by root26-darwin.sh into $IOS/jobs26 (as com.ioshyper.faceunlockd): Face ID's engine (components/faceid/faceunlockd.m),
+     16.5's job of the same label (Enable Face ID 1.0, /var/jb/usr/libexec/faceunlockd) now from the small image. Root: it opens
+     /dev/hakios-camera and keeps the faces 0600 in /var/mobile/Library/Preferences/com.ioshyper.faceunlock.plist. It serves
+     SpringBoard and Settings only (checked per request); its lines ("faceunlockd: ...") go to the console. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ioshyper.faceunlockd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/faceunlockd</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

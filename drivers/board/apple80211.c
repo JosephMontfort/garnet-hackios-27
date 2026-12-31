@@ -193,9 +193,9 @@ struct apple80211_assoc_26 {
 	struct apple80211_assoc_params params;
 };
 
-/* EVENT_ASSOC_DONE (9) payload in iOS 26/27 (_dispatchAsyncAssocEvent): 0x1cc bytes. */
+/* EVENT_ASSOC_DONE (9) payload in iOS 27 (_dispatchAsyncAssocEvent): 0x21c (540) bytes. */
 struct apple80211_assoc_event {
-	uint8_t attempts[10][44];
+	uint8_t attempts[10][52];
 	uint32_t reserved[2];
 	uint32_t reason;
 	uint32_t result;
@@ -273,9 +273,10 @@ _Static_assert(sizeof(struct apple80211_assoc_params) == 0x7c && offsetof(struct
     "common association parameters");
 _Static_assert(sizeof(struct apple80211_assoc_26) == 0x8c && offsetof(struct apple80211_assoc_26, params) == 0x10,
     "the association request prefix as iOS 26/27 has it");
-_Static_assert(sizeof(struct apple80211_assoc_event) == 0x1cc && offsetof(struct apple80211_assoc_event, result) == 0x1c4 &&
-    offsetof(struct apple80211_assoc_event, has_result) == 0x1c8,
-    "the association-done event as iOS 26/27 reads it");
+_Static_assert(sizeof(struct apple80211_assoc_event) == 0x21c && offsetof(struct apple80211_assoc_event, reason) == 0x210 &&
+    offsetof(struct apple80211_assoc_event, result) == 0x214 &&
+    offsetof(struct apple80211_assoc_event, has_result) == 0x218,
+    "the association-done event as iOS 27 reads it");
 _Static_assert(sizeof(struct apple80211_ssid_changed) == 40 && offsetof(struct apple80211_ssid_changed, ssid) == 8,
     "the SSID event as IO80211 reads it");
 _Static_assert(sizeof(struct apple80211_bssid_changed) == 20 && offsetof(struct apple80211_bssid_changed, bssid) == 4,
@@ -1098,7 +1099,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 					hakios_sta_state(st);
 					memcpy(ev->attempts[0], st->bss.bssid, 6);
 				}
-				ev->reason = res;
+				ev->reason = status == 0 ? 0u : res;
 				ev->result = res;
 				ev->has_result = 1;
 				post(EVENT_ASSOC_DONE, ev, sizeof(*ev));

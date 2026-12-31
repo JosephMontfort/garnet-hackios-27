@@ -171,8 +171,16 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 	return replace_method_of_kind('-', class_name, selector, expected, replacement, original_out);
 }
 
-/* UIKitCore 24B119 (iOS 27.2); the values below are unslid IMPs from its dyld shared cache. */
-#if defined(HAKIOS_IOS27)
+/* UIKitCore 24C101 (iOS 27.3.1, iPhone12,1 / n104ap) and 24B119 (iOS 27.2); unslid IMPs from each dyld shared cache. */
+#if defined(HAKIOS_IOS27_24C101)
+#define UIDeviceBatteryLevelIMP             0x1856273c8UL
+#define UIDeviceBatteryStateIMP             0x184cb95c0UL
+#define UIBatteryViewShowsPercentageIMP     0x184e249e0UL
+#define UIBatteryViewSetShowsPercentageIMP  0x1847e96d0UL
+#define UIBatteryViewShouldShowBoltIMP      0x184ddca80UL
+#define UIBatteryViewChargePercentIMP       0x184add484UL
+#define UIBatteryViewSetChargePercentIMP    0x184ea8f58UL
+#elif defined(HAKIOS_IOS27)
 #define UIDeviceBatteryLevelIMP             0x1855c6becUL
 #define UIDeviceBatteryStateIMP             0x184c6c448UL
 #define UIBatteryViewShowsPercentageIMP     0x184dd3838UL

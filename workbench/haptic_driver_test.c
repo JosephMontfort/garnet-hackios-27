@@ -993,6 +993,13 @@ fifo_voltage_caps_and_quantize(void)
 	CHECK(old_mv <= 1700u && brief_mv >= 3200u && brief_mv <= 3600u && brief_mv > old_mv + 1500u,
 	      "brief kbd click mv=%u (old=%u), expected old<=1700 brief=3200..3600", brief_mv, old_mv);
 	CHECK(sustain_mv <= 1400u, "brief flag must never raise sustained cap: %u", sustain_mv);
+	/* Ringtone-only boost raises sustained cap to 3600 mV and active floor to 3000 mV, without affecting normal mode. */
+	hakios_haptic_set_ringing(true);
+	CHECK(hv_fifo_cap_mv(272u) == 3600u, "ringtone sustained cap should be 3600 mV, got %u", hv_fifo_cap_mv(272u));
+	uint32_t ring_mv = hv_fifo_mv_for_chunk_mode(kbd, 16, 272u, false);
+	CHECK(ring_mv >= 3000u && ring_mv <= 3600u, "ringtone active chunk should be 3000..3600 mV, got %u", ring_mv);
+	hakios_haptic_set_ringing(false);
+	CHECK(hv_fifo_cap_mv(272u) == 1400u, "non-ringing sustained cap must remain 1400 mV, got %u", hv_fifo_cap_mv(272u));
 	hv_fifo_quantize_s8(loud, s8, 16, 32767u);
 	CHECK(s8[0] == 127 && s8[1] == -127, "expected +/-127 got %d/%d", s8[0], s8[1]);
 }
@@ -1156,6 +1163,110 @@ fifo_burst_and_sequence(void)
 	      p_cfg.reg[HV_CFG_EN_CTL], p_ptn.reg[HV_PTN_FIFO_RATE_CFG], p_cfg.reg[HV_CFG_MISC_STATUS]);
 }
 
+static void
+fifo_rapid_multi_click_burst(void)
+{
+	int16_t click[160], gap[120], tone[160];
+	uint32_t quiet_run = 0, pulse_samples = 0, rearms = 0, mv_played = 0, gap_max = 0;
+	bool brief = true, mv_brief = false;
+
+	hv_vmax_override = 0;
+	hv_vmax_step_mv = 50u;
+	/* ~250 Hz key click at real iOS Actuator amplitude (6277/32767) and 15 ms (120-sample) silent gap. */
+	for (unsigned i = 0; i < 160; i++) {
+		click[i] = (int16_t)(((i / 16u) & 1u) ? -6277 : 6277);
+		tone[i] = (int16_t)(((i / 20u) & 1u) ? -28000 : 28000);
+	}
+	memset(gap, 0, sizeof(gap));
+
+	/* 1) Five discrete rapid-typing clicks chained inside one STREAMING event with 15 ms silent gaps. */
+	for (unsigned k = 0; k < 5; k++) {
+		hv_fifo_pulse_step(click, 160u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+		uint32_t mv = hv_fifo_mv_for_chunk_mode(click, 160u, mv_played, mv_brief);
+
+		CHECK(mv >= 3200u && mv <= 3600u, "rapid click %u dropped to %u mV (played=%u brief=%d)", k, mv, mv_played, mv_brief);
+		if (k < 4) {
+			hv_fifo_pulse_step(gap, 120u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+		}
+	}
+	CHECK(rearms == 4u && gap_max == 120u, "expected 4 re-arms and gap_max=120 across 5 rapid clicks, got %u/%u", rearms, gap_max);
+
+	/* 2) Two 42.75 ms (342-sample) clicks separated by an empty-FIFO 12+ ms pause (no zero padding). */
+	quiet_run = 0;
+	pulse_samples = 0;
+	rearms = 0;
+	gap_max = 0;
+	brief = true;
+	hv_fifo_pulse_step(click, 160u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+	hv_fifo_pulse_step(click, 160u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+	CHECK(!brief && pulse_samples >= 272u, "expected first 40 ms click to clear brief: brief=%d samples=%u", brief, pulse_samples);
+	hv_fifo_pulse_step(click, 160u, true, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+	uint32_t mv2 = hv_fifo_mv_for_chunk_mode(click, 160u, mv_played, mv_brief);
+	CHECK(rearms == 1u && mv_brief && gap_max == HV_FIFO_CLICK_GAP_SAMPLES && mv2 >= 3200u && mv2 <= 3600u,
+	    "empty-FIFO gap click failed to re-arm: rearms=%u brief=%d gap_max=%u mv=%u", rearms, mv_brief, gap_max, mv2);
+
+	/* 3) Continuous sustained vibration (no quiet gaps) never re-arms and stays capped at 1400 mV past 34 ms. */
+	quiet_run = 0;
+	pulse_samples = 0;
+	rearms = 0;
+	gap_max = 0;
+	brief = false;
+	for (unsigned c = 0; c < 6; c++) {
+		hv_fifo_pulse_step(tone, 160u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+		uint32_t mv = hv_fifo_mv_for_chunk_mode(tone, 160u, mv_played, mv_brief);
+
+		if (c >= 2) {
+			CHECK(mv <= 1400u, "sustained tone chunk %u exceeded 1400 mV: %u mV", c, mv);
+		}
+	}
+	CHECK(rearms == 0u && !brief && gap_max == 0u, "continuous tone wrongly re-armed: rearms=%u brief=%d gap_max=%u", rearms, brief, gap_max);
+
+	/* 4) Same chunk containing [tail of sustained click (20), 12 ms silence (120), new click (100)]. */
+	int16_t combo[240];
+	memset(combo, 0, sizeof(combo));
+	for (unsigned i = 0; i < 20; i++) {
+		combo[i] = (int16_t)(((i / 4u) & 1u) ? -6277 : 6277);
+	}
+	for (unsigned i = 140; i < 240; i++) {
+		combo[i] = (int16_t)(((i / 16u) & 1u) ? -6277 : 6277);
+	}
+	quiet_run = 0;
+	pulse_samples = 300u;
+	rearms = 0;
+	gap_max = 0;
+	brief = false;
+	hv_fifo_pulse_step(combo, 240u, false, &quiet_run, &pulse_samples, &brief, &rearms, &mv_played, &mv_brief, &gap_max);
+	uint32_t mv4 = hv_fifo_mv_for_chunk_mode(combo + 140, 100u, mv_played, mv_brief);
+	CHECK(rearms == 1u && gap_max == 120u && mv_played == 0u && mv_brief && pulse_samples == 100u && mv4 >= 3200u && mv4 <= 3600u,
+	    "same-chunk click after gap failed: rearms=%u gap_max=%u played=%u brief=%d samples=%u mv=%u",
+	    rearms, gap_max, mv_played, mv_brief, pulse_samples, mv4);
+}
+
+static void
+fifo_silence_drain_and_cut_caps(void)
+{
+	int16_t click[4] = { 6277, -6277, 0, 0 };
+
+	/* 1) Pure-zero CoreAudio chunks are forwarded for the first 12 ms ringdown, then skipped so FIFO drains to IDLE. */
+	CHECK(!hv_fifo_skip_silent_write(0u, 0u), "expected silence write kept at quiet_run=0");
+	CHECK(!hv_fifo_skip_silent_write(HV_SILENT_BELOW, HV_FIFO_CLICK_GAP_SAMPLES - 1u), "expected silence write kept below 12 ms");
+	CHECK(hv_fifo_skip_silent_write(0u, HV_FIFO_CLICK_GAP_SAMPLES), "expected pure silence skipped at >= 12 ms");
+	CHECK(hv_fifo_skip_silent_write(HV_SILENT_BELOW, HV_FIFO_CLICK_GAP_SAMPLES + 40u), "expected <= HV_SILENT_BELOW skipped at >= 12 ms");
+	CHECK(!hv_fifo_skip_silent_write(HV_SILENT_BELOW + 1u, HV_FIFO_CLICK_GAP_SAMPLES + 40u), "expected audible click never skipped");
+	CHECK(hv_pcm_active_count(click, 4u) == 2u, "expected active count 2, got %u", hv_pcm_active_count(click, 4u));
+
+	/* 2) Continuous tone (rearms == 0) still cuts at 1000 ms wall clock or 8000 samples (safety invariant unchanged). */
+	CHECK(!hv_fifo_should_cut(999000ull, 7999u, 7999u, 7999u, 0u), "continuous tone cut early");
+	CHECK(hv_fifo_should_cut(1001000ull, 7000u, 7000u, 7000u, 0u), "continuous tone failed wall-clock 1 s cut");
+	CHECK(hv_fifo_should_cut(900000ull, 8000u, 7000u, 7000u, 0u), "continuous tone failed 8000-sample cut");
+
+	/* 3) Rapid discrete typing (rearms > 0) does NOT falsely cut at 1 s on silent gaps, yet keeps hard caps. */
+	CHECK(!hv_fifo_should_cut(1500000ull, 12000u, 1600u, 85u, 10u), "rapid discrete clicks falsely cut at 1.5 s");
+	CHECK(hv_fifo_should_cut(1500000ull, 12000u, 8000u, 85u, 10u), "discrete clicks failed cumulative 1 s active cap");
+	CHECK(hv_fifo_should_cut(1500000ull, 12000u, 8000u, 8000u, 1u), "single pulse after rearm failed 1 s continuous cap");
+	CHECK(hv_fifo_should_cut(4001000ull, 12000u, 1600u, 85u, 10u), "rapid clicks failed 4 s failsafe cap");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1179,6 +1290,8 @@ main(int argc, char **argv)
 		{ "fifo_decimation_and_ring", fifo_decimation_and_ring },
 		{ "fifo_voltage_caps_and_quantize", fifo_voltage_caps_and_quantize },
 		{ "fifo_burst_and_sequence", fifo_burst_and_sequence },
+		{ "fifo_rapid_multi_click_burst", fifo_rapid_multi_click_burst },
+		{ "fifo_silence_drain_and_cut_caps", fifo_silence_drain_and_cut_caps },
 	};
 
 	if (argc < 2) {

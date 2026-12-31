@@ -385,6 +385,9 @@ battery_poll(void)
  * and passed on to the power source that Darwin reads (iokit/Kernel/BoardBattery.cpp).
  */
 static int battery_design_uah, battery_cycles;  /* (and battery_full_uah, above) */
+static struct bat_coulomb battery_coulomb;
+static uint32_t battery_coulomb_en = ~0u;
+static unsigned long long battery_lag_logged_ms;
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
@@ -398,13 +401,47 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
 void
 hakios_battery_report(const struct hakios_battery_state *b)
 {
-	int percent = (b->percent_hundredths + 50) / 100;
+	int raw_pct100 = b->percent_hundredths;
+	int eff_pct100 = raw_pct100;
+	int percent;
 	const int hundredths = b->temperature_hundredths;
 	struct hakios_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
+	uint64_t now_ns;
+	unsigned long long now_ms;
+	int full_eff;
 	bool back;
 
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
 	lck_mtx_lock(&battery_report_lock);
+	if (b->full_uah > 0) {
+		battery_full_uah = b->full_uah;
+	}
+	if (b->design_uah > 0) {
+		battery_design_uah = b->design_uah;
+	}
+	if (b->cycles > 0) {
+		battery_cycles = b->cycles;
+	}
+	if (battery_coulomb_en == ~0u) {
+		battery_coulomb_en = 1;
+		PE_parse_boot_argn("battery_coulomb", &battery_coulomb_en, sizeof(battery_coulomb_en));
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	now_ms = now_ns / NSEC_PER_MSEC;
+	full_eff = b->full_uah > 0 ? b->full_uah : battery_full_uah;
+	if (battery_coulomb_en && b->present && !b->external && b->status == 2 && full_eff > 100000 && b->current_ua > 0) {
+		eff_pct100 = bat_coulomb_update(&battery_coulomb, raw_pct100, b->current_ua, full_eff, b->status, now_ms);
+		if (raw_pct100 - eff_pct100 >= 200 && (battery_lag_logged_ms == 0 || now_ms - battery_lag_logged_ms >= 60000ull)) {
+			battery_lag_logged_ms = now_ms;
+			printf("battery: battmgr lag: raw=%d%% est=%d%% (coulomb drained %lld mAh of %d mAh full; chg_cnt=%d mAh)\n",
+			    raw_pct100 / 100, (eff_pct100 + 50) / 100, battery_coulomb.drained_uah_total / 1000ll,
+			    full_eff / 1000, b->charge_uah / 1000);
+		}
+	} else {
+		(void)bat_coulomb_update(&battery_coulomb, raw_pct100, 0, full_eff, b->status, now_ms);
+	}
+	told.percent_hundredths = eff_pct100;
+	percent = (eff_pct100 + 50) / 100;
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
@@ -417,17 +454,8 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
-	battery_soc_estimated = 0;
+	battery_soc_estimated = (eff_pct100 != raw_pct100) ? 1 : 0;
 	battery_charger_action = b->status;
-	if (b->full_uah > 0) {
-		battery_full_uah = b->full_uah;
-	}
-	if (b->design_uah > 0) {
-		battery_design_uah = b->design_uah;
-	}
-	if (b->cycles > 0) {
-		battery_cycles = b->cycles;
-	}
 	back = !battery_source_dsp && battery_dsp_gave_way;
 	battery_dsp_gave_way = false;
 	battery_source_dsp = 1;

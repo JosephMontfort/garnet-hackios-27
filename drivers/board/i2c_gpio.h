@@ -16,6 +16,14 @@
 
 #include "time.h"
 
+#if defined(HAKIOS_I2C_GPIO_SHARED_LOCK)
+extern void hakios_i2c_gpio_lock(unsigned sda, unsigned scl);
+extern void hakios_i2c_gpio_unlock(unsigned sda, unsigned scl);
+#else
+static inline void hakios_i2c_gpio_lock(unsigned sda, unsigned scl) { (void)sda; (void)scl; }
+static inline void hakios_i2c_gpio_unlock(unsigned sda, unsigned scl) { (void)sda; (void)scl; }
+#endif
+
 struct i2c_gpio {
 	unsigned sda, scl;              /* the two pins, by number */
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
@@ -114,6 +122,7 @@ i2c_gpio_give_back(const struct i2c_gpio *bus)
 	wr(GPIO_IO(bus->scl), bus->found_io[1] & 2);
 	wr(GPIO_CFG(bus->sda), bus->found_cfg[0]);
 	wr(GPIO_CFG(bus->scl), bus->found_cfg[1]);
+	hakios_i2c_gpio_unlock(bus->sda, bus->scl);
 }
 
 /*
@@ -123,6 +132,7 @@ i2c_gpio_give_back(const struct i2c_gpio *bus)
 static inline bool
 i2c_gpio_take(struct i2c_gpio *bus)
 {
+	hakios_i2c_gpio_lock(bus->sda, bus->scl);
 	bus->found_cfg[0] = rd(GPIO_CFG(bus->sda));
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));
@@ -150,6 +160,7 @@ i2c_gpio_take(struct i2c_gpio *bus)
 static inline bool
 i2c_gpio_unwedge(struct i2c_gpio *bus, unsigned *clocks)
 {
+	hakios_i2c_gpio_lock(bus->sda, bus->scl);
 	bus->found_cfg[0] = rd(GPIO_CFG(bus->sda));
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));

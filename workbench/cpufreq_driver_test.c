@@ -376,22 +376,22 @@ governor_row_past_the_table(void)
 	CHECK(gov[1].row <= gov[1].top && gov[1].looks_at[gov[1].row] == 1, "a look counted at row %u", gov[1].row);
 }
 
-/* down only after four looks that want it, and then to the most any of them wanted */
+/* down only after four looks that want it (32 ms), and then to the most any of them wanted */
 static void
 governor_goes_down_slowly(void)
 {
 	governed();
-	look(10);                               /* 2400 MHz * 10% * 1.25 = 300 MHz: row 0 */
 	look(27);                               /* 810 MHz: row 2 (940.8) */
-	look(23);                               /* 690 MHz: row 1 (710.4) */
+	look(10);                               /* 2400 MHz * 10% * 1.25 = 300 MHz: row 0 */
+	look(10);
 	CHECK(epss.wanted[1] == 8, "three looks: still at the top: %u", epss.wanted[1]);
 	look(10);
 	CHECK(epss.wanted[1] == 2, "the fourth: the most of the four, row 2: %u", epss.wanted[1]);
 	CHECK(epss.wanted[0] == 0 && epss.wanted[2] == 0, "the idle groups after the same four looks: rows %u %u", epss.wanted[0],
 	    epss.wanted[2]);
-	look(10);
-	look(10);
-	look(10);
+	for (int i = 0; i < 3; i++) {
+		look(10);
+	}
 	CHECK(epss.wanted[1] == 2, "three more: %u", epss.wanted[1]);
 	look(10);
 	CHECK(epss.wanted[1] == 0, "and four: row 0: %u", epss.wanted[1]);
@@ -409,11 +409,7 @@ governor_goes_up_at_once(void)
 	look(89);                               /* 300 MHz * 89% * 1.25 = 333.75 MHz: row 1 */
 	CHECK(epss.wanted[1] == 1, "busy: the row that covers it, at once: %u", epss.wanted[1]);
 	look(0);
-	look(0);
-	look(0);
 	look(50);                               /* 710.4 MHz * 50% * 1.25 = 444 MHz, row 1 again: the looks down start again */
-	look(0);
-	look(0);
 	look(0);
 	CHECK(epss.wanted[1] == 1, "not down: a look at its row came between: %u", epss.wanted[1]);
 	look(90);
@@ -542,6 +538,46 @@ nothing_to_park(void)
 	CHECK(recommended() == ~0u, "the scheduler never told: %#x", recommended());
 }
 
+/* touch/animation boost caps A55 at 75% (~1497 MHz) and A78 at 85% (~2054 MHz, matching stock Android swipe) */
+static void
+governor_little_hint_capped(void)
+{
+	governed();
+	CHECK(gov[0].hint_pct == 75u && gov[0].hint_row < gov[0].top,
+	    "little group hint capped at 75%%: pct=%u row=%u/%u", gov[0].hint_pct, gov[0].hint_row, gov[0].top);
+	CHECK(gov[1].hint_pct == 85u && gov[1].hint_row < gov[1].top,
+	    "big group hint capped at 85%%: pct=%u row=%u/%u", gov[1].hint_pct, gov[1].hint_row, gov[1].top);
+}
+
+/* GPU DVFS must not cold-start at 345 MHz on fresh submits or self-starve during UI animations, yet drop to 295 MHz when idle */
+static void
+gpu_dvfs_no_self_starvation(void)
+{
+	CHECK(cpufreq_gpu_dvfs_target_mhz(true, true, 0, 90, 940) == 295u, "screen off -> 295");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 200, 50, 940) == 295u, "idle >= 200ms -> 295");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, true, 80, 10, 940) == 734u, "active touch/anim quiet floor >= 734");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, true, 10, 10, 940) == 734u, "active touch/anim light frame holds 734");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, true, 80, 26, 940) == 940u, "active touch/anim >=25%% -> cap 940");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, true, 10, 35, 734) == 734u, "thermal cap respected when active");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 16, 36, 940) == 940u, "serialized 36%% busy UI -> cap 940");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 16, 22, 940) == 734u, "moderate 22%% busy -> 734");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 16, 0, 940) == 600u, "fresh submit (<50ms) warm-starts at 600");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 80, 14, 940) == 600u, "light-moderate 14%% busy -> 600");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 80, 8, 940) == 500u, "light 8%% busy -> 500");
+	CHECK(cpufreq_gpu_dvfs_target_mhz(false, false, 80, 2, 940) == 345u, "tiny 2%% busy -> 345");
+}
+
+/* DDR_REST must not trigger during active UI animations, only on screen-off or true idle >= 200 ms */
+static void
+ddr_rest_requires_real_idle(void)
+{
+	CHECK(cpufreq_want_ddr_rest(true, false, 0, 80, 90), "screen off -> DDR_REST");
+	CHECK(!cpufreq_want_ddr_rest(false, true, 0, 10, 20), "active touch/anim -> full DDR");
+	CHECK(!cpufreq_want_ddr_rest(false, false, 16, 46, 50), "non-touch 46%% GPU animation -> full DDR");
+	CHECK(!cpufreq_want_ddr_rest(false, false, 150, 5, 10), "idle < 200ms -> full DDR");
+	CHECK(cpufreq_want_ddr_rest(false, false, 200, 5, 20), "true idle >= 200ms -> DDR_REST");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -553,7 +589,8 @@ main(int argc, char **argv)
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
-		{ "nothing_to_park", nothing_to_park },
+		{ "nothing_to_park", nothing_to_park }, { "governor_little_hint_capped", governor_little_hint_capped },
+		{ "gpu_dvfs_no_self_starvation", gpu_dvfs_no_self_starvation }, { "ddr_rest_requires_real_idle", ddr_rest_requires_real_idle },
 	};
 
 	if (argc < 2) {

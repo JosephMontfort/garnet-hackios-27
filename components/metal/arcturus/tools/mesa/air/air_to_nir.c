@@ -4943,6 +4943,27 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                                                             air_nir_bit_size(c, in->base.type))));
          return true;
       }
+      /* A load through a texture or sampler handle pointer (e.g. Photos Edit's
+       * vertex_main+fragment_main loading a texture/sampler wrapper or handle at
+       * block 0, instruction 1): propagate the bound resource handle directly
+       * instead of refusing the pipeline. */
+      if (p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER) {
+         if (in->base.type->kind == AIR_TYPE_POINTER) {
+            air_set(c, &in->base, p);
+            return true;
+         }
+         if (in->base.type->kind == AIR_TYPE_STRUCT && in->base.type->num_members == 1) {
+            struct air_val *agg = air_val_agg(c, 1);
+            agg->elems[0] = p;
+            air_set(c, &in->base, agg);
+            return true;
+         }
+         if (in->base.type->kind == AIR_TYPE_INT) {
+            air_note(c, "a scalar load through a texture or sampler pointer returns non-zero handle sentinel");
+            air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, 1, air_nir_bit_size(c, in->base.type))));
+            return true;
+         }
+      }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;

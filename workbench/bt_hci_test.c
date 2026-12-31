@@ -184,13 +184,110 @@ supported_commands(void)
 	    "the reporting said only when it is answered");
 }
 
+/* Enhanced Setup/Accept Synchronous Connection: non-HCI data paths forced to HCI (0x00) */
+static void
+sco_hci_path(void)
+{
+	uint8_t params[63], c[72];
+	unsigned n;
+
+	/* 0x043d (59 bytes, base 0): PCM (0x01) -> HCI (0x00) */
+	memset(params, 0, sizeof(params));
+	params[46] = 0x02; params[47] = 0x02;
+	params[48] = 0x01; params[49] = 0x01;
+	params[50] = 0x01; params[51] = 0x01;
+	params[52] = 0x10; params[53] = 0x10;
+	n = command(c, 0x043d, params, 59);
+	CHECK(bt_force_hci_sco_path(c, n, BT_Q_DEFAULT), "0x043d PCM path rewritten");
+	CHECK(c[4 + 50] == 0 && c[4 + 51] == 0 && c[4 + 52] == 0 && c[4 + 53] == 0 &&
+	    c[4 + 46] == 0 && c[4 + 47] == 0 && c[4 + 48] == 0 && c[4 + 49] == 0,
+	    "0x043d paths, unit sizes, formats, and MSB positions cleared");
+	CHECK(!bt_force_hci_sco_path(c, n, BT_Q_DEFAULT), "0x043d already HCI: no-op");
+
+	/* 0x043e (63 bytes, base 4): PCM (0x01) -> HCI (0x00), disabled (0xff) untouched */
+	memset(params, 0, sizeof(params));
+	params[4 + 46] = 0x02; params[4 + 48] = 0x03;
+	params[4 + 50] = 0x01; params[4 + 52] = 0x08;
+	params[4 + 51] = 0xff; params[4 + 53] = 0x04;
+	n = command(c, 0x043e, params, 63);
+	CHECK(bt_force_hci_sco_path(c, n, BT_Q_DEFAULT), "0x043e input PCM path rewritten");
+	CHECK(c[4 + 4 + 50] == 0 && c[4 + 4 + 52] == 0 && c[4 + 4 + 46] == 0 && c[4 + 4 + 48] == 0, "0x043e input cleared");
+	CHECK(c[4 + 4 + 51] == 0xff && c[4 + 4 + 53] == 0x04, "0x043e disabled output path preserved");
+
+	/* HCI path (0x00) with nonzero unit size -> unit size cleared */
+	memset(params, 0, sizeof(params));
+	params[50] = 0x00; params[52] = 0x10;
+	n = command(c, 0x043d, params, 59);
+	CHECK(bt_force_hci_sco_path(c, n, BT_Q_DEFAULT) && c[4 + 52] == 0, "0x043d HCI nonzero unit size cleared");
+
+	/* Quirk disabled -> untouched */
+	memset(params, 0, sizeof(params));
+	params[50] = 0x01; params[51] = 0x01;
+	n = command(c, 0x043d, params, 59);
+	CHECK(!bt_force_hci_sco_path(c, n, BT_Q_DEFAULT & ~BT_Q_SCO_HCI) && c[4 + 50] == 1 && c[4 + 51] == 1,
+	    "without BT_Q_SCO_HCI: untouched");
+}
+
+static void
+sco_mtu_and_chunk(void)
+{
+	uint8_t slen = 0xff;
+	uint16_t snum = 0xffff;
+
+	/* HCI_Read_Buffer_Size (0x1005) Command Complete: ACL 1024x8, SCO 60x10 */
+	const uint8_t ok60[] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+		0x00, 0x04, 0x3c, 0x08, 0x00, 0x0a, 0x00,
+	};
+	CHECK(bt_sco_mtu_from_read_buffer_size(ok60, sizeof(ok60), &slen, &snum), "0x1005 parsed");
+	CHECK(slen == 60 && snum == 10, "sco_len=60 sco_num=10");
+	CHECK(bt_sco_chunk_limit(true, slen, snum) == 60, "chunk limit 60 for 60x10");
+
+	/* Large controller SCO len (240) still clamped to 60 B to fit 16-word GENI TX FIFO */
+	const uint8_t ok240[] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+		0x00, 0x04, 0xf0, 0x08, 0x00, 0x08, 0x00,
+	};
+	CHECK(bt_sco_mtu_from_read_buffer_size(ok240, sizeof(ok240), &slen, &snum), "0x1005 240 parsed");
+	CHECK(slen == 240 && snum == 8, "sco_len=240 sco_num=8");
+	CHECK(bt_sco_chunk_limit(true, slen, snum) == 60, "chunk limit clamped to 60");
+
+	/* Smaller controller SCO len (48) respected */
+	CHECK(bt_sco_chunk_limit(true, 48, 4) == 48, "chunk limit 48 for 48x4");
+
+	/* Zero SCO buffers -> drop cleanly (limit 0) */
+	const uint8_t zero[] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+		0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00,
+	};
+	CHECK(bt_sco_mtu_from_read_buffer_size(zero, sizeof(zero), &slen, &snum), "0x1005 zero parsed");
+	CHECK(slen == 0 && snum == 0 && bt_sco_chunk_limit(true, slen, snum) == 0, "zero SCO buffers -> 0");
+
+	/* Unknown state before 0x1005 -> safe default 60 B */
+	CHECK(bt_sco_chunk_limit(false, 0, 0) == 60, "unknown SCO MTU defaults to 60");
+
+	/* Non-zero status, wrong opcode, or truncated event rejected */
+	const uint8_t bad_status[] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x01,
+		0x00, 0x04, 0x3c, 0x08, 0x00, 0x0a, 0x00,
+	};
+	CHECK(!bt_sco_mtu_from_read_buffer_size(bad_status, sizeof(bad_status), &slen, &snum), "status!=0 ignored");
+	CHECK(!bt_sco_mtu_from_read_buffer_size(ok60, sizeof(ok60) - 1, &slen, &snum), "truncated ignored");
+
+	/* BT_Q_DROP_SCO is enabled in BT_Q_DEFAULT to protect WCN3990 from H4 SCO CTS=1 lockup */
+	CHECK(bt_should_drop_sco(BT_Q_DEFAULT), "BT_Q_DROP_SCO enabled by default");
+	CHECK(bt_should_drop_sco(BT_Q_DROP_SCO), "BT_Q_DROP_SCO enables drop");
+	CHECK(!bt_should_drop_sco(BT_Q_DEFAULT & ~BT_Q_DROP_SCO), "clearing BT_Q_DROP_SCO disables drop");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
-		{ "supported_commands", supported_commands },
+		{ "supported_commands", supported_commands }, { "sco_hci_path", sco_hci_path },
+		{ "sco_mtu_and_chunk", sco_mtu_and_chunk },
 	};
 
 	if (argc < 2) {

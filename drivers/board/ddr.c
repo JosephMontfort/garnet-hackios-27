@@ -140,7 +140,8 @@ ddr_slots(void)
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
-static bool ddr_voted;
+static bool ddr_voted, ddr_screen_idle_now;
+static uint32_t ddr_active_vote = 0x3fff;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -205,9 +206,26 @@ ddr_raise(void)
 	 * A request without an answer was triggered all the same, and may well be in force: it is given back at the run's end
 	 * like one that was answered (else the loader and the next kernel run with the memory at its top)
 	 */
+	ddr_active_vote = vote;
+	ddr_screen_idle_now = false;
 	ddr_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;     /* (the words, not where they are) */
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0,
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
+}
+
+void
+hakios_ddr_screen_idle(bool idle)
+{
+	uint32_t want;
+	if (!ddr_voted || ddr_rsc == 0 || idle == ddr_screen_idle_now) {
+		return;
+	}
+	want = idle ? DDR_REST : ddr_active_vote;
+	hakios_rpmh_lock();
+	if (ddr_vote(want) == NULL) {
+		ddr_screen_idle_now = idle;
+	}
+	hakios_rpmh_unlock();
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */

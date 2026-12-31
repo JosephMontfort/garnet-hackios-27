@@ -162,3 +162,60 @@ SYSCTL_PROC(_hw_board, OID_AUTO, name, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_PROC(_hw_board, OID_AUTO, soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, description, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, features, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3, sysctl_board, "A", "");
+
+/*
+ * Shared per-(sda, scl) atomic spin/wait lock for bit-banged I2C buses shared across drivers
+ * (e.g. garnet gpio24/25 used by both speaker AW88261 and camera WL2866D). Bounded wait so
+ * panic/shutdown contexts with interrupts disabled can never deadlock.
+ */
+struct i2c_gpio_lock_slot {
+	uint32_t key;
+	volatile uint32_t locked;
+};
+
+static struct i2c_gpio_lock_slot i2c_gpio_locks[8];
+static volatile uint32_t i2c_gpio_fallback_lock;
+
+static volatile uint32_t *
+i2c_gpio_lock_word(unsigned sda, unsigned scl)
+{
+	uint32_t key = 0x80000000u | ((sda & 0x7fffu) << 16) | (scl & 0xffffu);
+
+	for (unsigned i = 0; i < sizeof(i2c_gpio_locks) / sizeof(i2c_gpio_locks[0]); i++) {
+		uint32_t cur = __atomic_load_n(&i2c_gpio_locks[i].key, __ATOMIC_ACQUIRE);
+
+		if (cur == key) {
+			return &i2c_gpio_locks[i].locked;
+		}
+		if (cur == 0) {
+			uint32_t expected = 0;
+
+			if (__atomic_compare_exchange_n(&i2c_gpio_locks[i].key, &expected, key, false, __ATOMIC_ACQ_REL,
+			    __ATOMIC_ACQUIRE) || expected == key) {
+				return &i2c_gpio_locks[i].locked;
+			}
+		}
+	}
+	return &i2c_gpio_fallback_lock;
+}
+
+void
+hakios_i2c_gpio_lock(unsigned sda, unsigned scl)
+{
+	volatile uint32_t *word = i2c_gpio_lock_word(sda, scl);
+
+	for (unsigned tries = 0; tries < 10000; tries++) {
+		if (__atomic_exchange_n(word, 1, __ATOMIC_ACQUIRE) == 0) {
+			return;
+		}
+		delay(20);
+	}
+}
+
+void
+hakios_i2c_gpio_unlock(unsigned sda, unsigned scl)
+{
+	volatile uint32_t *word = i2c_gpio_lock_word(sda, scl);
+
+	__atomic_store_n(word, 0, __ATOMIC_RELEASE);
+}

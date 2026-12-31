@@ -46,9 +46,14 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "tweaks_filter_core.h"
+
+#define TWEAKS_DISABLED_SENTINEL "/var/jb/.tweaks_disabled"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -213,7 +218,7 @@ core_foundation_fits(CFTypeRef versions)
 			return false;
 		}
 	}
-	return kCFCoreFoundationVersionNumber >= bound[0] && (count == 1 || kCFCoreFoundationVersionNumber < bound[1]);
+	return hakios_cf_version_matches(kCFCoreFoundationVersionNumber, bound, (size_t)count);
 }
 
 /* Whether the list at `path` names this program. */
@@ -274,39 +279,34 @@ wanted_here(const char *path, const char *name, const char *identifier)
 	all = !(mode != NULL && CFGetTypeID(mode) == CFStringGetTypeID() &&
 	    CFStringCompare(mode, CFSTR("Any"), 0) == kCFCompareEqualTo);
 	used = (bundles != NULL) + (executables != NULL) + (classes != NULL);
-	if (used == 0) {
-		/* (only a version: every program of it; nothing this knows: no program, rather than every one) */
-		wanted = versions != NULL;
-		if (!wanted) {
-			say("hakios: tweaks: %s: its Filter names no bundle, program, class or version: not loaded\n", path);
-		}
-	} else if (all) {
-		wanted = (bundles == NULL || hits[0]) && (executables == NULL || hits[1]) && (classes == NULL || hits[2]);
-	} else {
-		wanted = hits[0] || hits[1] || hits[2];
+	wanted = hakios_filter_eval(versions != NULL, true,
+	    bundles != NULL, hits[0],
+	    executables != NULL, hits[1],
+	    classes != NULL, hits[2],
+	    !all);
+	if (used == 0 && !wanted) {
+		say("hakios: tweaks: %s: its Filter names no bundle, program, class or version: not loaded\n", path);
 	}
 	CFRelease(plist);
 	return wanted;
 }
 
-/* notweaks=1 among the boot-args, as a word of its own */
-static bool
-tweaks_off(void)
+/* Return kill-switch reason (tweaks=0, notweaks=1, env, or sentinel), or NULL if enabled. */
+static const char *
+tweaks_off_reason(void)
 {
 	char arguments[1024];
 	size_t size = sizeof(arguments) - 1;
-	const char *at;
+	struct stat st;
+	bool sentinel;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
-		return false;
+	arguments[0] = '\0';
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		arguments[size < sizeof(arguments) ? size : sizeof(arguments) - 1] = '\0';
 	}
-	arguments[size < sizeof(arguments) ? size : sizeof(arguments) - 1] = '\0';
-	for (at = strstr(arguments, "notweaks=1"); at != NULL; at = strstr(at + 1, "notweaks=1")) {
-		if ((at == arguments || at[-1] == ' ') && (at[10] == '\0' || at[10] == ' ')) {
-			return true;
-		}
-	}
-	return false;
+	sentinel = (lstat(TWEAKS_DISABLED_SENTINEL, &st) == 0);
+	return hakios_tweaks_disabled_reason(arguments, getenv("HAKIOS_NO_TWEAKS"),
+	    getenv("DISABLE_TWEAKS"), sentinel);
 }
 
 /* (on SpringBoard's main queue, half a minute after it began to run it: this start got through) */
@@ -356,8 +356,14 @@ load_the_tweaks(void)
 	const char *who = bundle_identifier(identifier, sizeof(identifier)) ? identifier : NULL;
 	int opened = 0, tried = 0;
 
-	if (tweaks_off()) {
-		say("hakios: tweaks: notweaks=1: none opened in %s\n", name != NULL ? name : "?");
+	{
+		const char *reason = tweaks_off_reason();
+		if (reason != NULL) {
+			say("hakios: tweaks: disabled (%s): none opened in %s\n", reason, name != NULL ? name : "?");
+			return;
+		}
+	}
+	if (hakios_tweaks_process_denied(name)) {
 		return;
 	}
 	if (name != NULL && strcmp(name, "SpringBoard") == 0 && !springboard_may_open_tweaks()) {

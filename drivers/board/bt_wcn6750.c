@@ -274,6 +274,7 @@ static int level;                       /* bt= */
  * "boot" and "init" by it: the controller is booted here, not by BlueTool.
  */
 static int bt_state;
+static volatile bool supplies_active;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
     "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
@@ -477,6 +478,7 @@ supplies_known(uint32_t addresses[MAX_SUPPLIES])
 static bool
 supplies_on(const uint32_t addresses[MAX_SUPPLIES])
 {
+	supplies_active = true;
 	for (unsigned i = 0; i < SUPPLIES; i++) {
 		uint32_t address[3] = { addresses[i] + VRM_VOLTAGE, addresses[i] + VRM_ENABLE, addresses[i] + VRM_MODE };
 		uint32_t data[3] = { supplies[i].millivolts, 1, VRM_MODE_LDO_HPM };
@@ -685,6 +687,8 @@ engine_ready(void)
 	return true;
 }
 
+static bool uart_flow;
+
 static bool
 uart_init(bool flow)
 {
@@ -701,6 +705,7 @@ uart_init(bool flow)
 	gpio_configure(PIN_RX, PIN_FUNCTION_UART, PULL_NONE, 2, false);
 	pins_changed = true;
 	uart_changed = true;
+	uart_flow = flow;
 	saved_clk_sel = rd(SE(SE_GENI_CLK_SEL));
 	/* geni_se_init(): FIFO mode, every interrupt cleared, the engine's defaults */
 	wr(SE(SE_GSI_EVENT_EN), 0);
@@ -758,14 +763,23 @@ static bool
 transmit_failed(void)
 {
 	wr(SE(SE_GENI_M_CMD_CTRL), 1u << 2);
-	for (unsigned i = 0; i < 100 && !(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_CANCEL); i++) {
+	for (unsigned i = 0; i < 2000 && !(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_CANCEL); i++) {
 		sleep_us(10);
 	}
 	if (!(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_CANCEL)) {
 		wr(SE(SE_GENI_M_CMD_CTRL), 1u << 1);
-		for (unsigned i = 0; i < 100 && !(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_ABORT); i++) {
+		for (unsigned i = 0; i < 2000 && !(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_ABORT); i++) {
 			sleep_us(10);
 		}
+	}
+	/* If CTS is held high, a stalled TX FIFO may stay wedged (0x20000010); briefly bypass CTS to finish abort. */
+	if ((rd(SE(SE_GENI_TX_FIFO_STATUS)) & 0xfffffff) != 0) {
+		wr(SE(SE_UART_TX_TRANS_CFG), 2);
+		wr(SE(SE_GENI_M_CMD_CTRL), 1u << 1);
+		for (unsigned i = 0; i < 2000 && !(rd(SE(SE_GENI_M_IRQ_STATUS)) & M_CMD_ABORT); i++) {
+			sleep_us(10);
+		}
+		wr(SE(SE_UART_TX_TRANS_CFG), uart_flow ? 0 : 2);
 	}
 	wr(SE(SE_GENI_M_IRQ_CLEAR), 0xffffffff);
 	return false;
@@ -777,6 +791,16 @@ transmit(const uint8_t *bytes, unsigned length)
 {
 	uint32_t depth = (rd(SE(SE_HW_PARAM_0)) >> 16) & 0x3f;
 
+	/* Wait for CTS=0 before starting UART_START so a brief flow-control hold never splits an H4 frame. */
+	if (uart_flow) {
+		for (unsigned tries = 0; gpio_get(PIN_CTS) != 0; tries++) {
+			if (tries >= 10000) {
+				say("bt: CTS stayed high before TX (%u bytes)\n", length);
+				return false;
+			}
+			sleep_us(100);
+		}
+	}
 	wr(SE(SE_GENI_M_IRQ_CLEAR), 0xffffffff);
 	wr(SE(SE_UART_TX_TRANS_LEN), length);
 	wr(SE(SE_GENI_M_CMD0), UART_START);
@@ -787,7 +811,7 @@ transmit(const uint8_t *bytes, unsigned length)
 			word |= (uint32_t)bytes[i + j] << (8 * j);
 		}
 		for (unsigned tries = 0; (rd(SE(SE_GENI_TX_FIFO_STATUS)) & 0xfffffff) >= depth; tries++) {
-			if (tries >= 2000) {
+			if (tries >= 10000) {
 				say("bt: the TX FIFO stays full (CTS %u)\n", gpio_get(PIN_CTS));
 				return transmit_failed();
 			}
@@ -795,8 +819,8 @@ transmit(const uint8_t *bytes, unsigned length)
 		}
 		wr(SE(SE_GENI_TX_FIFO), word);
 	}
-	/* (at 115200 baud a byte takes 87 us) */
-	for (unsigned i = 0; i < 2000 + length; i++) {
+	/* (at 115200 baud a byte takes 87 us; allow 1000 ms for CTS flow-control holds during Wi-Fi/BT A2DP coex) */
+	for (unsigned i = 0; i < 10000 + length; i++) {
 		uint32_t status = rd(SE(SE_GENI_M_IRQ_STATUS));
 
 		if (status & M_ERRORS) {
@@ -1470,13 +1494,25 @@ ibs_wake(void)
 static int
 controller_send(const uint8_t *h4, unsigned length)
 {
+	const bool is_hci_reset = length == 4 && h4[0] == BT_H4_COMMAND && h4[1] == 0x03 && h4[2] == 0x0c && h4[3] == 0x00;
+
 	if (tx_lost) {
-		return EIO;
+		if (!is_hci_reset) {
+			return EIO;
+		}
+		say("bt: recovering from TX stall on HCI_Reset (tx_fifo=%#x CTS=%u)\n",
+		    rd(SE(SE_GENI_TX_FIFO_STATUS)), gpio_get(PIN_CTS));
+		if ((rd(SE(SE_GENI_TX_FIFO_STATUS)) & 0xfffffff) != 0) {
+			(void)transmit_failed();
+		}
+		tx_lost = false;
+		ibs.tx_awake = true;
 	}
 	ibs_wake();
 	if (!transmit(h4, length)) {
 		tx_lost = true;
-		say("bt: a packet of %u bytes went out in part, or not at all: the controller is sent nothing more\n", length);
+		say("bt: a packet of %u bytes (%02x %02x %02x %02x) went out in part, or not at all: pausing TX until HCI_Reset\n",
+		    length, length > 0 ? h4[0] : 0, length > 1 ? h4[1] : 0, length > 2 ? h4[2] : 0, length > 3 ? h4[3] : 0);
 		return EIO;
 	}
 	tx_ok_count++;
@@ -1666,6 +1702,21 @@ power_down(void)
 		wr(GCC(GCC_VOTE), rd(GCC(GCC_VOTE)) & ~added_votes);
 		added_votes = 0;
 	}
+	supplies_active = false;
+}
+
+bool
+hakios_bt_holds_rail(const char *resource)
+{
+	if (!supplies_active || resource == NULL || hw == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < SUPPLIES; i++) {
+		if (strcmp(supplies[i].name, resource) == 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* What is there, nothing written */

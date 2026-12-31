@@ -678,6 +678,15 @@ hakios_backlight_from_ios(uint32_t level65536)
 	}
 }
 
+extern void hakios_thermal_screen_state(uint32_t power_state) __attribute__((weak_import));
+
+uint32_t hakios_backlight_power_state(void);
+uint32_t
+hakios_backlight_power_state(void)
+{
+	return power;
+}
+
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
 {
@@ -708,7 +717,21 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
+		uint32_t prev = power;
+		uint32_t next = value > 2 ? 1 : value;
+
+		power = next;
+		if (next != prev) {
+			static uint32_t power_logged;
+
+			if (power_logged < 32) {
+				power_logged++;
+				say("backlight: hw.backlight.power %u -> %u\n", prev, next);
+			}
+			if (hakios_thermal_screen_state != NULL) {
+				hakios_thermal_screen_state(next);
+			}
+		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";

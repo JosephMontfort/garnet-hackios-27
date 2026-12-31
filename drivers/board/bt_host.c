@@ -682,6 +682,12 @@ static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[30
 static struct { uint16_t sent, asked; } pending[PENDING];
 static uint32_t translations;
 
+/* controller's real SCO buffer geometry learned from HCI_Read_Buffer_Size (0x1005) */
+static bool sco_mtu_known;
+static uint8_t sco_mtu_len;
+static uint16_t sco_mtu_num;
+static uint32_t sco_chunks_logged, sco_drops_logged;
+
 /* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
 static struct bt_adv adv;
 static uint8_t adv_command[16], adv_held[64];
@@ -707,8 +713,9 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			said_received = received;
 		}
 
-		/* what bluetoothd wrote: whole packets, to the controller or answered here */
-		for (;;) {
+		/* what bluetoothd wrote: bounded burst so A2DP/ACL traffic never starves controller RX events */
+		unsigned tx_burst = 0;
+		for (; tx_burst < 8; tx_burst++) {
 			unsigned have;
 			uint8_t first;
 			int n;
@@ -760,15 +767,78 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				answered_here++;
 				trace_packet('=', answer, (unsigned)length);
 				deliver(answer, (unsigned)length);
-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
-				sent++;
-				if (quirks & BT_Q_ADV_ADDRESS) {
-					bt_adv_sent(&adv, to_controller, (unsigned)n);
-				}
 			} else {
-				lck_mtx_lock(&bt_host_lock);
-				tx_dropped += (unsigned)n;
-				lck_mtx_unlock(&bt_host_lock);
+				if (to_controller[0] == BT_H4_COMMAND && n >= 4) {
+					unsigned cmd_op = bt_opcode(to_controller, (unsigned)n);
+					if (cmd_op == 0x0428 || cmd_op == 0x0429 || cmd_op == 0x043d || cmd_op == 0x043e) {
+						static unsigned sco_cmds_logged;
+						if (sco_cmds_logged++ < 8) {
+							say("bt: SCO setup cmd 0x%04x (%d B)\n", cmd_op, n);
+						}
+					}
+				}
+				if (bt_force_hci_sco_path(to_controller, (unsigned)n, quirks)) {
+					static unsigned sco_rewrites;
+					if (sco_rewrites++ < 8) {
+						say("bt: 0x%04x SCO data path forced to HCI (0x00)\n", bt_opcode(to_controller, (unsigned)n));
+					}
+				}
+				if (to_controller[0] == BT_H4_SCO && n >= 4) {
+					unsigned limit = bt_should_drop_sco(quirks) ? 0u : bt_sco_chunk_limit(sco_mtu_known, sco_mtu_len, sco_mtu_num);
+					unsigned plen = to_controller[3];
+					if (plen > (unsigned)n - 4u) {
+						plen = (unsigned)n - 4u;
+					}
+					if (limit == 0) {
+						if (sco_drops_logged++ < 8) {
+							say("bt: dropping H4 SCO packet (%d B, %02x %02x %02x %02x): %s\n",
+							    n, to_controller[0], to_controller[1], to_controller[2], to_controller[3],
+							    bt_should_drop_sco(quirks) ? "BT_Q_DROP_SCO (protects WCN3990 A2DP)" : "zero SCO buffers");
+						}
+					} else if (plen > limit) {
+						uint8_t chunk[4 + 60];
+						unsigned off = 0;
+						if (sco_chunks_logged++ < 4) {
+							say("bt: fragmenting %u-byte H4 SCO payload into <=%u-byte chunks (sco_len=%u sco_num=%u)\n",
+							    plen, limit, sco_mtu_len, sco_mtu_num);
+						}
+						chunk[0] = BT_H4_SCO;
+						chunk[1] = to_controller[1];
+						chunk[2] = to_controller[2];
+						while (off < plen) {
+							unsigned clen = plen - off;
+							if (clen > limit) {
+								clen = limit;
+							}
+							chunk[3] = (uint8_t)clen;
+							memcpy(chunk + 4, to_controller + 4 + off, clen);
+							if (controller->send(chunk, 4u + clen) == 0) {
+								sent++;
+							} else {
+								lck_mtx_lock(&bt_host_lock);
+								tx_dropped += 4u + clen;
+								lck_mtx_unlock(&bt_host_lock);
+								break;
+							}
+							off += clen;
+						}
+					} else if (controller->send(to_controller, (unsigned)n) == 0) {
+						sent++;
+					} else {
+						lck_mtx_lock(&bt_host_lock);
+						tx_dropped += (unsigned)n;
+						lck_mtx_unlock(&bt_host_lock);
+					}
+				} else if (controller->send(to_controller, (unsigned)n) == 0) {
+					sent++;
+					if (quirks & BT_Q_ADV_ADDRESS) {
+						bt_adv_sent(&adv, to_controller, (unsigned)n);
+					}
+				} else {
+					lck_mtx_lock(&bt_host_lock);
+					tx_dropped += (unsigned)n;
+					lck_mtx_unlock(&bt_host_lock);
+				}
 			}
 		}
 		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
@@ -776,10 +846,21 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * The first is waited for up to a second -- the UART's interrupt, or bluetoothd's write (kick), ends the wait --
 		 * the rest not at all; 5 ms each with a controller that cannot be kicked (its receive is a poll) */
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller),
-		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
+		    tx_burst == 8 ? 0 : controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
 		    k++) {
 			received++;
 			trace_packet('<', from_controller, (unsigned)length);
+			{
+				uint8_t slen = 0;
+				uint16_t snum = 0;
+				if (bt_sco_mtu_from_read_buffer_size(from_controller, (unsigned)length, &slen, &snum)) {
+					sco_mtu_known = true;
+					sco_mtu_len = slen;
+					sco_mtu_num = snum;
+					say("bt: controller SCO buffer size = %u bytes x %u packets (TX chunk limit %u B)\n",
+					    slen, snum, bt_sco_chunk_limit(true, slen, snum));
+				}
+			}
 			for (unsigned slot = 0; slot < PENDING; slot++) {
 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
 				    pending[slot].asked)) {

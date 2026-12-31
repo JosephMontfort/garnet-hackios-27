@@ -65,7 +65,8 @@ full, said by Darwin's power source in minutes from the charge and an averaged c
 
 ## Excluded from this repository
 
-Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:
+Firmware and binaries of others are generally excluded from upstream HakiOS and checked by `tools/check-publishable.sh`:
 Apple's Darwin files and shaders, Qualcomm/Xiaomi firmware (ADSP, GPU, Wi-Fi, Bluetooth, touch), device trees,
 prebuilt UEFI drivers, and the touch firmware header `focaltech_fw.h`
 (make it from your own phone with `tools/mk-focaltech-fw.py`).
+Garnet-specific board assets under `firmware/garnet/` / `device/garnet/prebuilt/` are documented separately; do not redistribute Apple software or private Wi-Fi credentials (`fw/network`).

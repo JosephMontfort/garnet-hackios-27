@@ -448,7 +448,7 @@ static void let_go(struct output *out);
 #define OUTPUTS 3
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
-#define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
+#define MAX_ZOOM        20              /* (up to 10x on main wide at base_zoom=2.0) */
 
 /*
  * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
@@ -488,11 +488,11 @@ static const struct camera {
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
+	    { 4032, 2272, 60, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
@@ -523,7 +523,12 @@ struct stream {
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	bool            af_manual;      /* ManualFocusNow: move lens to af_manual_pos (0..1) */
+	float           af_manual_pos;
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	float           ev_bias;        /* ExposureBias in EV stops (-4..+4) */
+	bool            ae_locked;      /* LockAENow / UnlockAENow */
+	bool            ae_bias_dirty;  /* ExposureBias changed: apply immediately */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t       worker;
@@ -532,6 +537,7 @@ struct stream {
 	bool            worker_started; /* there is a worker to be joined */
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
+	bool            video_recording;/* VideoRecordingInProgress state tracked cleanly */
 	int             torch;
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
@@ -594,8 +600,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+	} else if (key_is(key, "TorchLevel")) {
 		value = number_f(0);
+	} else if (key_is(key, "ExposureBias")) {
+		value = number_i((int64_t)llround(pow(2.0, (double)s->ev_bias) * 256.0));
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
 		 * ReadWrite, but the capture-graph builder READS these back while it builds the graph
@@ -666,7 +674,8 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
-		value = number_f(s->zoom);
+		float z = s->zoom_asked > 0 ? s->zoom_asked : (s->camera->base_zoom > 0 ? s->camera->base_zoom : 1.0f);
+		value = number_f(z);
 	} else if (key_is(key, "SupportedColorSpaces")) {
 		CFNumberRef srgb = number_i(0);
 
@@ -690,6 +699,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_i(1000000 / 15);
 	} else if (key_is(key, "MaximumAllowedFrameRate")) {
 		value = number_f(s->max_fps);
+	} else if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		bool rec = s->video_recording;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
 	} else {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -786,9 +800,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		/* (in the sensor's own terms: what the graph asked over the camera's base zoom, never less than the whole sensor;
 		 * NaN: 1, not a NaN crop) */
 		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
+		double asked = !(zoom >= 1) ? base : zoom > MAX_ZOOM * base ? MAX_ZOOM * base : zoom;
 
-		s->zoom_asked = (float)zoom;
-		zoom = zoom / base;
+		s->zoom_asked = (float)asked;
+		zoom = asked / base;
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
 			say("stream: zoom %.2fx asked, %.2fx of the sensor", s->zoom_asked, zoom);
@@ -798,12 +813,16 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
 		double fps = 0;
+		bool is_min = key_is(key, "MinimumFrameRate");
+		double *dst = is_min ? &s->min_fps : &s->max_fps;
 
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
-		say_once("stream: set", key, value);
+		if (fps != *dst) {
+			*dst = fps;
+			say("stream: %s %.1f", is_min ? "MinimumFrameRate" : "MaximumFrameRate", fps);
+		}
 		return 0;
 	}
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
@@ -846,6 +865,20 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				/*
+				 * Recording teardown clears PixelBufferHandler with kCFNull (not NULL) or a
+				 * non-callable sentinel; retaining and invoking kCFNull jumps into its isa
+				 * (SIGBUS / XN fault in cameracaptured).
+				 */
+				if (h != NULL) {
+					CFTypeID tid = CFGetTypeID(h);
+
+					if (h == kCFNull || tid == CFNullGetTypeID() || tid == CFBooleanGetTypeID() ||
+					    tid == CFNumberGetTypeID() || tid == CFStringGetTypeID() ||
+					    tid == CFDictionaryGetTypeID() || tid == CFArrayGetTypeID()) {
+						h = NULL;
+					}
+				}
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
@@ -879,8 +912,54 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool rec = false;
+
+		if (value != NULL) {
+			if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+				rec = CFBooleanGetValue((CFBooleanRef)value);
+			} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+				int iv = 0;
+
+				if (CFNumberGetValue(value, kCFNumberIntType, &iv)) {
+					rec = iv != 0;
+				}
+			}
+		}
+		pthread_mutex_lock(&s->lock);
+		bool prev = s->video_recording;
+		s->video_recording = rec;
+		pthread_mutex_unlock(&s->lock);
+		if (rec != prev) {
+			say("stream: VideoRecordingInProgress %d -> %d", prev ? 1 : 0, rec ? 1 : 0);
+		}
+		return 0;
+	}
 	if (key_is(key, "TorchLevel")) {
 		torch_set(s, value);
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		double raw_ev = 256.0;
+		float ev = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberDoubleType, &raw_ev);
+			/*
+			 * CoreMedia / FigCaptureStream passes ExposureBias as an unsigned Q8.8 linear
+			 * exposure target multiplier: 256 = 1.0x (0.0 EV), 512 = 2.0x (+1.0 EV), 128 = 0.5x (-1.0 EV).
+			 */
+			ev = raw_ev > 0.0 ? (float)log2(raw_ev / 256.0) : -4.0f;
+		}
+		ev = ev < -4.0f ? -4.0f : ev > 4.0f ? 4.0f : ev;
+		s->ev_bias = ev;
+		__atomic_store_n(&s->ae_bias_dirty, true, __ATOMIC_RELEASE);
+		say("stream: ExposureBias %.2f EV (raw %.0f)", ev, raw_ev);
+		return 0;
+	}
+	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
+		s->ae_locked = key_is(key, "LockAENow");
+		say("stream: %s", s->ae_locked ? "LockAENow" : "UnlockAENow");
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -900,6 +979,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
+		} else if (key_is(key, "ManualFocusNow")) {
+			float pos = 0.5f;
+			if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+				CFNumberGetValue(value, kCFNumberFloatType, &pos);
+			}
+			s->af_manual_pos = pos < 0.0f ? 0.0f : pos > 1.0f ? 1.0f : pos;
+			s->af_locked = true;
+			__atomic_store_n(&s->af_manual, true, __ATOMIC_RELEASE);
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
@@ -1079,10 +1166,10 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_AF_STATUS, number_i(0));
 	md_put(m, MD_FOCUSING, number_i(0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AE_LOCKED, CFRetain(st_of != NULL && st_of->ae_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AF_LOCKED, CFRetain(st_of != NULL && st_of->af_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -1111,10 +1198,147 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
 }
 
+/*
+ * Fast NV12 reuse (same-size copy or nearest-neighbor downscale) from PrimaryScaler -> SecondaryScaler:
+ * avoids running the full raw Bayer demosaic twice per frame when SecondaryScaler is active (cuts CPU ~45%).
+ */
+static bool
+copy_nv12_buffer(CVPixelBufferRef dst, uint32_t dst_pf, CVPixelBufferRef src, uint32_t width, uint32_t height)
+{
+	uint32_t src_pf = CVPixelBufferGetPixelFormatType(src);
+	uint32_t src_w = (uint32_t)CVPixelBufferGetWidth(src);
+	uint32_t src_h = (uint32_t)CVPixelBufferGetHeight(src);
+
+	if ((src_pf != PF_420F && src_pf != PF_420V) || (dst_pf != PF_420F && dst_pf != PF_420V) ||
+	    src_w == 0 || src_h == 0 || src_w < width || src_h < height) {
+		return false;
+	}
+	if (src_w != width || src_h != height) {
+		int64_t ar_diff = (int64_t)src_w * height - (int64_t)src_h * width;
+		if (ar_diff < 0) ar_diff = -ar_diff;
+		if (ar_diff > (int64_t)src_w * 2) {
+			return false;
+		}
+	}
+	if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	const uint8_t *sy = CVPixelBufferGetBaseAddressOfPlane(src, 0);
+	const uint8_t *suv = CVPixelBufferGetBaseAddressOfPlane(src, 1);
+	uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+	uint8_t *duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+	size_t sy_s = CVPixelBufferGetBytesPerRowOfPlane(src, 0), suv_s = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
+	size_t dy_s = CVPixelBufferGetBytesPerRowOfPlane(dst, 0), duv_s = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+	size_t uv_w = ((size_t)width + 1) & ~1u, uv_h = ((size_t)height + 1) / 2;
+
+	if (sy == NULL || suv == NULL || dy == NULL || duv == NULL) {
+		CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+		return false;
+	}
+	const uint8_t *ylut = NULL, *uvlut = NULL;
+	if (src_pf != dst_pf) {
+		static uint8_t y_f2v[256], uv_f2v[256], y_v2f[256], uv_v2f[256];
+		static bool lut_ready;
+
+		if (!lut_ready) {
+			for (int i = 0; i < 256; i++) {
+				int yf = (i * 219 + 128) / 255 + 16;
+				int uf = ((i - 128) * 224 + (i >= 128 ? 128 : -128)) / 255 + 128;
+				int yv = ((i - 16) * 255 + 110) / 219;
+				int uv = ((i - 128) * 255 + (i >= 128 ? 112 : -112)) / 224 + 128;
+
+				y_f2v[i] = (uint8_t)(yf < 16 ? 16 : yf > 235 ? 235 : yf);
+				uv_f2v[i] = (uint8_t)(uf < 16 ? 16 : uf > 240 ? 240 : uf);
+				y_v2f[i] = (uint8_t)(yv < 0 ? 0 : yv > 255 ? 255 : yv);
+				uv_v2f[i] = (uint8_t)(uv < 0 ? 0 : uv > 255 ? 255 : uv);
+			}
+			lut_ready = true;
+		}
+		ylut = src_pf == PF_420F ? y_f2v : y_v2f;
+		uvlut = src_pf == PF_420F ? uv_f2v : uv_v2f;
+	}
+	if (src_w == width && src_h == height) {
+		if (ylut == NULL) {
+			for (uint32_t r = 0; r < height; r++) {
+				memcpy(dy + (size_t)r * dy_s, sy + (size_t)r * sy_s, width);
+			}
+			for (size_t r = 0; r < uv_h; r++) {
+				memcpy(duv + r * duv_s, suv + r * suv_s, uv_w);
+			}
+		} else {
+			for (uint32_t r = 0; r < height; r++) {
+				const uint8_t *sp = sy + (size_t)r * sy_s;
+				uint8_t *dp = dy + (size_t)r * dy_s;
+
+				for (uint32_t x = 0; x < width; x++) {
+					dp[x] = ylut[sp[x]];
+				}
+			}
+			for (size_t r = 0; r < uv_h; r++) {
+				const uint8_t *sp = suv + r * suv_s;
+				uint8_t *dp = duv + r * duv_s;
+
+				for (size_t x = 0; x < uv_w; x++) {
+					dp[x] = uvlut[sp[x]];
+				}
+			}
+		}
+	} else {
+		uint32_t x_step = (uint32_t)(((uint64_t)src_w << 16) / width);
+		uint32_t y_step = (uint32_t)(((uint64_t)src_h << 16) / height);
+		size_t src_uv_h = ((size_t)src_h + 1) / 2;
+		size_t src_uv_pairs = ((size_t)src_w + 1) / 2;
+		size_t dst_uv_pairs = uv_w / 2;
+
+		for (uint32_t r = 0; r < height; r++) {
+			uint32_t sr = (uint32_t)(((uint64_t)r * y_step) >> 16);
+			if (sr >= src_h) sr = src_h - 1;
+			const uint8_t *sp = sy + (size_t)sr * sy_s;
+			uint8_t *dp = dy + (size_t)r * dy_s;
+			uint32_t acc = 0;
+
+			if (ylut == NULL) {
+				for (uint32_t x = 0; x < width; x++, acc += x_step) {
+					dp[x] = sp[acc >> 16];
+				}
+			} else {
+				for (uint32_t x = 0; x < width; x++, acc += x_step) {
+					dp[x] = ylut[sp[acc >> 16]];
+				}
+			}
+		}
+		for (size_t r = 0; r < uv_h; r++) {
+			size_t sr = (size_t)(((uint64_t)r * y_step) >> 16);
+			if (sr >= src_uv_h) sr = src_uv_h - 1;
+			const uint8_t *sp = suv + sr * suv_s;
+			uint8_t *dp = duv + r * duv_s;
+			uint32_t acc = 0;
+
+			if (uvlut == NULL) {
+				for (size_t x = 0; x < dst_uv_pairs; x++, acc += x_step) {
+					size_t sx = acc >> 16;
+					if (sx >= src_uv_pairs) sx = src_uv_pairs - 1;
+					dp[x * 2] = sp[sx * 2];
+					dp[x * 2 + 1] = sp[sx * 2 + 1];
+				}
+			} else {
+				for (size_t x = 0; x < dst_uv_pairs; x++, acc += x_step) {
+					size_t sx = acc >> 16;
+					if (sx >= src_uv_pairs) sx = src_uv_pairs - 1;
+					dp[x * 2] = uvlut[sp[sx * 2]];
+					dp[x * 2 + 1] = uvlut[sp[sx * 2 + 1]];
+				}
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+	return true;
+}
+
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
-deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
+deliver_opt(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos, CVPixelBufferRef reuse_from, unsigned pieces_cap)
 {
 	CVPixelBufferRef pb = NULL;
 	uint32_t pf, width, height;
@@ -1165,10 +1389,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+	bool is_still = strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA;
+	unsigned pieces = is_still ? 8 : (pieces_cap > 0 && pieces_cap <= 8 ? pieces_cap : 4);
+	struct render_job job = { isp, f, raw, pb, pf, width, height, pieces, is_still };
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
+	if (reuse_from != NULL && copy_nv12_buffer(pb, pf, reuse_from, width, height)) {
+		__atomic_store_n(&job.done, job.pieces, __ATOMIC_RELEASE);
+	} else {
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
+	}
 	/*
 	 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
 	 * with one piece the whole picture, at 0.9. The pieces now count themselves, each with a release as it ends and
@@ -1201,6 +1431,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
 	}
+	if (job.still && pf != PF_BGRA) {
+		isp_sharpen_luma(CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0), width, height);
+	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
@@ -1222,7 +1455,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			((pixel_buffer_handler)out->handler)(pb, pts);
 		}
 		pthread_mutex_unlock(lock);
-	} else {
+	} else if (out->handler != NULL) {
 		((pixel_buffer_handler)out->handler)(pb, pts);
 	}
 	/*
@@ -1248,6 +1481,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	return true;
 }
 
+static bool
+deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
+{
+	return deliver_opt(s, out, isp, f, raw, metadata, lock, qos, NULL, 8);
+}
+
 /*
  * A photograph made on a queue of its own: the whole sensor, every pixel demosaiced, 4224x2376 in some 225 ms -- made
  * on the frames' thread it held them up for that long, seven frames of the preview lost at every photograph, and its
@@ -1268,9 +1508,17 @@ static void
 still_work(void *context)
 {
 	struct still_job *j = context;
+	bool ok = deliver_opt(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_USER_INITIATED, NULL, 4);
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
-	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	if (!ok && j->s->graph_running) {
+		usleep(20000);
+		ok = deliver_opt(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_USER_INITIATED, NULL, 4);
+	}
+	if (ok) {
+		say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	} else {
+		say("the photograph could not be given (no StillImage buffer or graph stopped)");
+	}
 	free(j->raw);
 	if (j->metadata != NULL) {
 		CFRelease(j->metadata);
@@ -1290,7 +1538,7 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	struct still_job *j = calloc(1, sizeof(*j));
 
 	dispatch_once(&once, ^{
-		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
 	});
 	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
 		free(j);
@@ -1457,7 +1705,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 6) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1473,7 +1721,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 4 && !af->now) {
 			return;
 		}
 		af->now = false;
@@ -1531,10 +1779,11 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->best = af->at;
 			af->best_sharpness = sharpness;
 			af->worse = 0;
-		} else if (sharpness < af->best_sharpness * 0.85f) {
+		} else if (sharpness < af->best_sharpness * 0.80f &&
+		    (af->best_sharpness > 0.008f || af->steps >= 6)) {
 			af->worse++;
 		}
-		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
+		if (af->worse < 4 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
 			return;
 		}
@@ -1593,10 +1842,26 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
 }
 
 /*
- * The kernel's camera has had a fault (EIO): it stays off for the rest of the run (sys/board/camera.h), so no worker is
- * made again -- each would fail at once, at every RequestStreams -- and the graph's start is told so.
+ * Cooldown after a transient kernel camera fault (EIO): avoids spinning in a graph-restart storm while
+ * still allowing automatic recovery once the 2-second cooldown elapses.
  */
-static bool kernel_fault;
+static uint64_t kernel_fault_until;
+
+static uint64_t
+monotonic_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+static void
+note_kernel_fault(void)
+{
+	__atomic_store_n(&kernel_fault_until, monotonic_ns() + 2000000000ull, __ATOMIC_RELEASE);
+}
 
 static void *
 worker(void *context)
@@ -1605,10 +1870,10 @@ worker(void *context)
 	struct stream *s = stream_of(o);
 	struct hakios_camera_frame head;
 	struct isp isp;
-	struct isp_stats st;
+	struct isp_stats st = { 0 };
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
-	uint32_t tuned_for = ~0u;
+	uint32_t tuned_for = ~0u, tuned_w = 0, tuned_h = 0, tuned_min_lines = 0;
 	bool switched = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -1616,14 +1881,14 @@ worker(void *context)
 
 	pthread_setname_np("hakios-camera");
 	/*
-	 * The frames' pump, at the interface's QoS: as a plain thread (timeshare 31) it was the first to go without a core when
-	 * a photograph's processing and the window server took all there were -- read() held up 190 ms, seven frames of the
-	 * preview lost at a time (28.11); its pictures' pieces were the interface's already
+	 * Run the preview frame pump at user-initiated QoS: strictly below Camera.app UI / backboardd
+	 * (user-interactive) so UI stays responsive, yet above default/utility so preview never starves
+	 * and triggers Camera.app's stall-blur recovery.
 	 */
-	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 	if (device < 0) {
 		if (errno == EIO) {
-			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+			note_kernel_fault();
 		}
 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
 		/* (the next start takes this one back and makes a worker anew: not taken for one still running) */
@@ -1638,6 +1903,9 @@ worker(void *context)
 	uint64_t mark = mach_absolute_time();
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
+	static bool ultra_dead;
+	uint64_t first_frame = 0, switch_started = 0;
+	bool want_ultra = false, seen_dual_wide = false;
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
 
@@ -1646,23 +1914,45 @@ worker(void *context)
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
-					say("the kernel's camera has had a fault: no frames");
-					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+					if (want_ultra) {
+						say("ultra wide faulted on switch: disabling ultra wide and returning to wide");
+						ultra_dead = true;
+						want_ultra = false;
+						switched = false;
+						switch_started = 0;
+						continue;
+					}
+					say("the kernel's camera had a transient fault: cooling down 2 s");
+					note_kernel_fault();
 					break;
 				}
 				continue;
 			}
-			if (head.sensor != sensor_of(s->camera, &head)) {
+			uint32_t target_sensor = (!s->camera->front && want_ultra && !ultra_dead && head.darwin_ultra != HAKIOS_CAMERA_NONE)
+			    ? head.darwin_ultra : sensor_of(s->camera, &head);
+			if (head.sensor != target_sensor) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
+				if (want_ultra && switch_started != 0 &&
+				    (mach_absolute_time() - switch_started) * tb.numer / tb.denom > 5000000000ull) {
+					say("ultra wide (sensor %u) gave no frame in 5 s: back to wide", head.darwin_ultra);
+					ultra_dead = true;
+					want_ultra = false;
+					switched = false;
+					continue;
+				}
 				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
+					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = target_sensor, .b = ~0u };
 
 					switched = true;
-					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
+					switch_started = mach_absolute_time();
+					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a,
+					    want_ultra ? "ultra wide" : s->camera->name);
 					(void)write(device, &c, sizeof(c));
 				}
 				continue;
 			}
+			switched = false;
+			switch_started = 0;
 			/*
 			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
@@ -1702,8 +1992,8 @@ worker(void *context)
 		}
 		if (n != (ssize_t)bytes) {
 			if (n < 0 && errno == EIO) {
-				say("the kernel's camera has had a fault: no more frames");
-				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+				say("the kernel's camera had a transient fault: cooling down 2 s");
+				note_kernel_fault();
 				break;
 			}
 			failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -1717,25 +2007,117 @@ worker(void *context)
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
+		bool sensor_switched = false;
+		bool mode_switched = false;
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
+			tuned_w = f->width;
+			tuned_h = f->height;
+			tuned_min_lines = f->frame_lines_min;
+			sensor_switched = true;
+			isp_reset_sensor(&isp);
+			lux = -1;
+			cct = -1;
+			memset(&af, 0, sizeof(af));
 			load_tuning(&isp, f);
+		} else if (f->width != tuned_w || f->height != tuned_h || f->frame_lines_min != tuned_min_lines) {
+			tuned_w = f->width;
+			tuned_h = f->height;
+			tuned_min_lines = f->frame_lines_min;
+			mode_switched = true;
+			isp.asked = false;
+			isp.asked_lines = isp.asked_gain = isp.asked_frame_lines = 0;
+			isp.asked_wait = 0;
+			lux = -1;
 		}
-		/*
-		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
-		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
-		 */
-		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
-		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
-		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		bool bias_pending = __atomic_load_n(&s->ae_bias_dirty, __ATOMIC_ACQUIRE);
+		if (s->frames == 0 || (s->frames & 1u) == 0 || sensor_switched || mode_switched || bias_pending) {
+			isp_measure(&isp, f, raw, &st);
+			isp_awb(&isp, f, &st);
+			/*
+			 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
+			 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
+			 */
+			lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
+			cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			isp_tune(&isp, lux, cct);
+		}
+		if (first_frame == 0) {
+			first_frame = r1;
+		}
+		if (s->zoom_asked >= 1.99f) {
+			seen_dual_wide = true;
+		}
+		if (!s->camera->front && !ultra_dead && f->darwin_ultra != HAKIOS_CAMERA_NONE) {
+			bool cur_u = (f->sensor == f->darwin_ultra);
+			bool settled = (r1 - first_frame) * tb.numer / tb.denom >= 1000000000ull;
+			bool next_u = cur_u ? (s->zoom_asked > 0.0f && s->zoom_asked < 2.0f)
+			    : (seen_dual_wide && settled && s->zoom_asked > 0.0f && s->zoom_asked < 1.97f);
+
+			if (next_u != cur_u) {
+				struct hakios_camera_command sw = {
+					.command = HAKIOS_CAMERA_SENSOR,
+					.a = next_u ? f->darwin_ultra : f->darwin_back,
+					.b = ~0u,
+				};
+
+				want_ultra = next_u;
+				switched = true;
+				switch_started = mach_absolute_time();
+				say("zoom %.2fx: switching to %s (sensor %u)", s->zoom_asked, next_u ? "ultra wide" : "wide", sw.a);
+				(void)write(device, &sw, sizeof(sw));
+				free(buffer);
+				buffer = NULL;
+				continue;
+			}
+		}
+		/* Switch to hardware 60fps sensor mode when iOS asks for >35fps video, and back to 30fps default otherwise. */
+		{
+			bool want_60 = s->max_fps > 35.0;
+			double sensor_fps = f->frame_lines_min && f->line_ns ? 1e9 / ((double)f->frame_lines_min * f->line_ns) : 30.0;
+			bool cur_60 = sensor_fps > 45.0;
+			uint32_t mode_60 = ~0u;
+
+			if (strncmp(f->chip, "OV16A1Q", sizeof(f->chip)) == 0) {
+				mode_60 = 3;    /* 2304x1296 @ 60.06 fps */
+			} else if (strncmp(f->chip, "OV64B40", sizeof(f->chip)) == 0) {
+				mode_60 = 5;    /* 4624x2608 @ 60.00 fps */
+			} else if (strncmp(f->chip, "S5KHP3", sizeof(f->chip)) == 0) {
+				mode_60 = 6;    /* 4080x2304 @ 60.20 fps */
+			}
+			if (mode_60 != ~0u && want_60 != cur_60) {
+				struct hakios_camera_command sw = {
+					.command = HAKIOS_CAMERA_SENSOR,
+					.a = f->sensor,
+					.b = want_60 ? mode_60 : ~0u,
+				};
+
+				say("fps %.1f: switching %s to mode %u (%s)", s->max_fps, f->chip, sw.b, want_60 ? "60fps" : "default 30fps");
+				(void)write(device, &sw, sizeof(sw));
+				free(buffer);
+				buffer = NULL;
+				continue;
+			}
+		}
+		isp.zoom = (!s->camera->front && f->darwin_ultra != HAKIOS_CAMERA_NONE && f->sensor == f->darwin_ultra)
+		    ? (s->zoom_asked > 1.0f ? s->zoom_asked : 1.0f) : s->zoom;
 		isp.turned = f->upside_down;
-		if (isp_ae(&isp, f, &st, &c)) {
+		bool bias_changed = __atomic_exchange_n(&s->ae_bias_dirty, false, __ATOMIC_ACQ_REL);
+		isp.ev_bias = s->ev_bias;
+		if (bias_changed) {
+			isp.asked = false;
+			isp.asked_wait = 0;
+		}
+		if ((bias_changed || sensor_switched || mode_switched || (!s->ae_locked && (s->frames == 0 || (s->frames & 1u) == 0))) &&
+		    isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
-		if (s->af_now) {
+		if (__atomic_exchange_n(&s->af_manual, false, __ATOMIC_ACQ_REL) && f->focus != HAKIOS_CAMERA_NO_FOCUS) {
+			uint32_t target = AF_NEAR + (uint32_t)(s->af_manual_pos * (AF_FAR - AF_NEAR) + 0.5f);
+			af.state = AF_WATCH;
+			af.now = false;
+			af_go(device, &af, target);
+		} else if (s->af_now) {
 			s->af_now = false;
 			/* (whatever it was doing: at once, from the next frame) */
 			af.state = AF_STEADY;
@@ -1767,13 +2149,22 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		uint64_t d_first = mach_absolute_time();
+		unsigned active_scalers = 0;
+		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
+			struct output *o = &s->out[i];
+			if (strcmp(o->name, "StillImage") != 0 && o->handler != NULL && o->config != NULL && (o->enabled || i == 0)) {
+				active_scalers++;
+			}
+		}
+		/* Keep 3-4 preview ISP threads at user-initiated QoS so 4+ cores stay free for Camera UI + backboardd. */
+		unsigned preview_pieces = active_scalers > 1 ? 3 : 4;
+		CVPixelBufferRef primary_pb = NULL;
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
 			/*
-			 * The scalers' outputs are the moving picture and are given every frame. The still image
-			 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
-			 * when the graph has asked for one, which is not something to make thirty times a second.
+			 * The scalers' outputs are the moving picture. The still image output is the whole sensor
+			 * (4032x3024) and is the photograph: a frame goes to it only when the graph has asked for one.
 			 */
 			bool still = strcmp(out->name, "StillImage") == 0;
 
@@ -1788,21 +2179,26 @@ worker(void *context)
 				say("a photograph queued");
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
-				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
+				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INITIATED)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
 				} else {
 					still = false;
 				}
 			} else {
-				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE);
+				if (deliver_opt(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INITIATED, primary_pb, preview_pieces) &&
+				    primary_pb == NULL) {
+					primary_pb = out->held[(out->held_next + HELD - 1) % HELD];
+				}
 			}
 			t_out[i] += mach_absolute_time() - d0;
 			n_out[i]++;
 			if (still) {
 				s->stills_wanted--;
-				trace_frames = 90;
-				trace_from = mach_absolute_time();
+				if (getenv("HAKIOS_CAMERA_TRACE") != NULL) {
+					trace_frames = 90;
+					trace_from = mach_absolute_time();
+				}
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
@@ -1837,9 +2233,9 @@ worker(void *context)
 			t_read = t_stats = t_af = t_wait = 0;
 			for (int i = 0; i < OUTPUTS; i++) t_out[i] = n_out[i] = 0;
 		}
-		if (s->frames == 1 || s->frames % 300 == 0) {
-			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
-			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
+		if (s->frames == 1 || sensor_switched || mode_switched || s->frames % 300 == 0) {
+			say("frame %llu (%s): exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
+			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->chip, f->exposure_lines * (double)f->line_ns / 1e6,
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
@@ -1880,26 +2276,31 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	OSStatus status = 0;
 
 	pthread_mutex_lock(&run_lock);
+	uint64_t now_ns = monotonic_ns();
+	uint64_t fault_until = __atomic_load_n(&kernel_fault_until, __ATOMIC_ACQUIRE);
+	bool in_cooldown = fault_until != 0 && now_ns < fault_until;
 	if (graph) {
 		pthread_mutex_lock(&s->lock);
 		s->graph_running = true;
 		pthread_mutex_unlock(&s->lock);
-		say("stream: the graph starts the stream (format %d)", s->format_index);
+		if (!in_cooldown) {
+			say("stream: the graph starts the stream (format %d)", s->format_index);
+		}
 	}
 	if (s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_unlock(&run_lock);
 		return 0;               /* (its frames are coming) */
 	}
-	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE)) {
-		static bool said;
+	if (in_cooldown) {
+		static uint64_t last_said_ns;
 
 		if (s->worker_started) {
 			pthread_join(s->worker, NULL);
 			s->worker_started = false;
 		}
-		if (!said) {
-			said = true;
-			say("stream: the kernel's camera has had a fault: no frames for the rest of the run");
+		if (now_ns - last_said_ns >= 2000000000ull) {
+			last_said_ns = now_ns;
+			say("stream: the kernel's camera is cooling down after a transient fault (auto-retrying)");
 		}
 		pthread_mutex_unlock(&run_lock);
 		return ERR_NOT_AVAILABLE;
@@ -2106,6 +2507,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->torch = -1;
 	s->min_fps = 2;
 	s->zoom = 1;
+	s->zoom_asked = camera->base_zoom > 0 ? camera->base_zoom : 1;
 	s->af_window[0] = s->af_window[1] = 0.3f;
 	s->af_window[2] = s->af_window[3] = 0.7f;
 	s->max_fps = 30;

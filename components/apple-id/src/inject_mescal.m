@@ -168,10 +168,11 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
  * object anyway (a fresh bare instance when the real one fails) and say it isComplete, so AMS goes on to call
  * signData, which we send to sapd. The FairPlay SAP crypto is never needed on the device.
  */
-static id (*old_fp_initType)(id, SEL, id, id, NSError **);
+typedef id (*fp_init_type_fn)(id __attribute__((ns_consumed)), SEL, NSInteger, id, NSError **) __attribute__((ns_returns_retained));
+static fp_init_type_fn old_fp_initType;
 
-static id
-new_fp_initType(id self, SEL _cmd, id type, id logKey, NSError **error)
+static id __attribute__((ns_returns_retained))
+new_fp_initType(id __attribute__((ns_consumed)) self, SEL _cmd, NSInteger type, id logKey, NSError **error)
 {
 	NSError *e = nil;
 	id result = old_fp_initType(self, _cmd, type, logKey, &e);
@@ -411,7 +412,7 @@ hakios_mescal_init(void)
 			Method cm2 = class_getInstanceMethod(fp, sel_registerName("isComplete"));
 
 			if (im != NULL) {
-				old_fp_initType = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(im);
+				old_fp_initType = (fp_init_type_fn)method_getImplementation(im);
 				method_setImplementation(im, (IMP)new_fp_initType);
 				say("hakios: mescal: -[AMSMescalFairPlay initWithMescalType:logKey:error:] survives SAPInit failure\n");
 			}

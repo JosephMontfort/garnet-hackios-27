@@ -280,6 +280,69 @@ amplifier_name(uint16_t id)
 	return "an amplifier this list does not know";
 }
 
+/* ---- FourSemi FS19xx / FS1945 (verified against Garnet vendor fs19xx_dlkm.ko v4.0.7) --------------- */
+
+#define FS_REG_STATUS           0x00            /* bit 1 (0x0002): PLL locked / clock ready */
+#define FS_REG_DEVID            0x03            /* fsm_probe(): 16-bit big-endian device ID */
+#define FS_REG_ACCESS_KEY       0x0b            /* fsm_access_key(): 0xca91 unlock, 0x0000 lock */
+#define FS_REG_ANASTAT          0x0e            /* fs19xx_reg_init(): expects 0x0003 or 0x0300 */
+#define FS_REG_SYSCTRL          0x10            /* 0x0002 soft reset, 0x0001 standby, 0x0000 power on */
+#define FS_REG_ANACTRL          0x11            /* 0x00ef on, 0x0000 off */
+#define FS_REG_TCOEF            0x14            /* fs19xx_reg_init(): tcoef << 1 from fs19xx.fsm INFO */
+#define FS_REG_AUDIOCTRL        0x16            /* fsm_config_vol(): (vol << 8) | (hi==0x17 ? 0x80 : 0xc0) */
+#define FS_REG_I2SCTRL          0x17            /* [15:12] srate (0x9=48 kHz, 0xb=96 kHz), [11] enable */
+#define FS_REG_DACCTRL          0x30            /* 0x0310 muted/standby, 0x0210 unmuted */
+#define FS_REG_TSCTRL           0x4c            /* bit 3 (0x0008): temp sense enable */
+#define FS_REG_PLLCTRL1         0xa1            /* PLL regs from fs19xx_dlkm.ko .rodata+0x1660 */
+#define FS_REG_PLLCTRL2         0xa2
+#define FS_REG_PLLCTRL3         0xa3
+
+#define FS_KEY_UNLOCK           0xca91
+#define FS_KEY_LOCK             0x0000
+#define FS_STAT_PLLS            (1u << 1)
+#define FS_DAC_MUTE             0x0310
+#define FS_DAC_UNMUTE           0x0210
+#define FS_VOL_NO_FSM_MAX       0xdf            /* conservative cap without DSP speaker protection */
+#define FS_VOL_STEP_EIGHTHS     3               /* ~0.375 dB/step */
+#define FS_SCENE_MUSIC          0x0001u         /* FSM_Scene=0: speaker music mode */
+#define FS_SCENE_VOICE          0x0002u         /* FSM_Scene=1: speakerphone voice mode */
+#define FS_SCENE_HANDSET        0x8000u         /* FSM_Scene=15: handset/earpiece mode (0x34 only) */
+#define FS_FSM_MAX_SIZE         (256u * 1024u)
+#define FS_FSM_MAX_DEVS         16u
+#define FS_FSM_TYPE_INFO        1u
+#define FS_FSM_TYPE_COMMON      2u
+#define FS_FSM_TYPE_SCENE       3u
+
+/* Valid DEVID >> 8 values from fs19xx_dlkm.ko fsm_detect_device() .rodata jump table. */
+static bool
+fs_is_fs19xx_id(uint16_t id)
+{
+	uint8_t hi = (uint8_t)(id >> 8);
+
+	return hi == 0x29 || hi == 0x17;
+}
+
+static bool
+fs_is_known_id(uint16_t id)
+{
+	uint8_t hi = (uint8_t)(id >> 8);
+
+	return hi == 0x29 || hi == 0x17 || hi == 0x05 || hi == 0x06 || hi == 0x0b;
+}
+
+static const char *
+fs_amplifier_name(uint16_t id)
+{
+	switch (id >> 8) {
+	case 0x29: return "FourSemi FS19xx/FS1945 (fs19xx_ops)";
+	case 0x17: return "FourSemi FS19xx (fs19xx_ops)";
+	case 0x05:
+	case 0x06:
+	case 0x0b: return "FourSemi FS16xx/FS18xx (legacy)";
+	}
+	return "unknown";
+}
+
 /* ---- the amplifiers, as Android's driver runs them -------------------------------------------------- */
 
 #define AW_ID                   0x00            /* reads the chip ID; 0x55aa written resets the chip */
@@ -332,6 +395,8 @@ amplifier_name(uint16_t id)
 
 /* Android's configuration file ("ACF", Awinic's format; Linux: sound/soc/codecs/aw88395/aw88395_lib.c) */
 #define ACF_PROFILE_MUSIC       0
+#define ACF_PROFILE_VOICE       1
+#define ACF_PROFILE_RECEIVER    10
 #define ACF_DATA_REGISTERS      4               /* a block with a header of its own and registers in it */
 #define ACF_DATA_MONITOR        10              /* the driver's "monitor": what to do when the chip is cold or the battery low */
 #define MONITOR_ROWS            8
@@ -341,8 +406,10 @@ struct amplifier {
 	uint8_t address;
 	unsigned device;                /* the file's device number for it (Android's sound-channel) */
 	char where[20];                 /* for the log: "0x35, slot 0" */
-	uint16_t profile[64][2];        /* register, value */
+	uint16_t profile[64][2];        /* Music register, value */
 	unsigned count;
+	uint16_t rcv_profile[64][2];    /* Receiver (earpiece) register, value (AW88261 dev 0) */
+	unsigned rcv_count;
 	uint16_t sysctrl;               /* what the profile has for 0x04, 0x08 and 0x05 */
 	uint16_t i2sctrl3;
 	uint16_t volume_at;             /* Android's level: from the profile's 0x05, in eighths of a dB of attenuation */
@@ -363,6 +430,20 @@ static struct amplifier amplifiers[2] = {
 	{ .device = 0, .temp_row = -1, .vbat_row = -1 },
 	{ .device = 1, .temp_row = -1, .vbat_row = -1 },
 };
+enum amp_family { AMP_NONE = 0, AMP_AW88261, AMP_FS19XX };
+static enum amp_family amp_family = AMP_NONE;
+static volatile enum amp_family detected_family = AMP_NONE;
+static volatile bool probe_active;
+static uint16_t fs_devid[2];
+static uint8_t fs_vol[2];
+static bool fs_present[2];
+static bool fs_fsm_applied[2];
+static uint32_t fs_rate_hz;
+static uint32_t fs_bclk_hz;
+static const uint8_t *fs_fsm_data;
+static uint64_t fs_fsm_size;
+static bool voice_route_active, voice_route_earpiece;
+static uint16_t fs_scene_mask = FS_SCENE_MUSIC;
 static bool broken;                     /* something went wrong: both are powered down (or that is tried again), nothing more is done */
 
 /* The board's speaker { } taken: the bus's pins, each amplifier's address. False if the board file has none. */
@@ -501,7 +582,8 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 			acf_monitor(device, acf + offset, (uint64_t)offset + length <= size ? length : 0);
 			continue;
 		}
-		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC || strcmp(name, "aw88261") != 0) {
+		if (kind != ACF_DATA_REGISTERS || (profile != ACF_PROFILE_MUSIC && profile != ACF_PROFILE_RECEIVER) ||
+		    strcmp(name, "aw88261") != 0) {
 			continue;
 		}
 		for (unsigned i = 0; i < 2; i++) {
@@ -516,18 +598,29 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 		checksum = le32(block);
 		data_length = le32(block + 0x10);
 		count = le32(block + ACF_BLOCK_HEADER);
+		const char *pname = profile == ACF_PROFILE_RECEIVER ? "Receiver" : "Music";
 		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 64 ||
 		    le32(block + 0x20) != 2 || le32(block + 0x24) != 2) {
-			say("speaker: device %u's Music profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
-			    data_length, count);
+			say("speaker: device %u's %s profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
+			    pname, data_length, count);
 			return false;
 		}
 		for (uint32_t i = 4; i < ACF_BLOCK_HEADER + data_length; i++) {
 			sum += block[i];
 		}
 		if (sum != checksum) {
-			say("speaker: device %u's Music profile does not add up (%#x, the file says %#x)\n", device, sum, checksum);
+			say("speaker: device %u's %s profile does not add up (%#x, the file says %#x)\n", device, pname, sum, checksum);
 			return false;
+		}
+		if (profile == ACF_PROFILE_RECEIVER) {
+			a->rcv_count = count;
+			for (uint32_t i = 0; i < count; i++) {
+				const uint8_t *pair = block + ACF_BLOCK_HEADER + 4 + 4 * i;
+
+				a->rcv_profile[i][0] = (uint16_t)(pair[0] | pair[1] << 8);
+				a->rcv_profile[i][1] = (uint16_t)(pair[2] | pair[3] << 8);
+			}
+			continue;
 		}
 		a->count = count;
 		for (uint32_t i = 0; i < count; i++) {
@@ -578,11 +671,38 @@ acf_profiles(const uint8_t *acf, uint64_t size)
  * be done, which hakios_speaker_stop() and hakios_speaker_quiesce() try again.
  */
 static bool
+fs_power_down_one(struct amplifier *a)
+{
+	uint16_t after = 0;
+	bool ok;
+
+	a->down_pending = true;
+	a->down_tries++;
+	ok = register_write(a->address, FS_REG_DACCTRL, FS_DAC_MUTE);
+	wait_ms(10);
+	ok = register_write(a->address, FS_REG_SYSCTRL, 0x0001) && ok;
+	ok = register_write(a->address, FS_REG_ANACTRL, 0x0000) && ok;
+	if (!ok || !register_read(a->address, FS_REG_SYSCTRL, &after) || (after & 0x0001) == 0) {
+		if (!hushed) {
+			say("speaker: FS19xx %s: shutdown NOT CONFIRMED (0x10 reads 0x%04x)\n", a->where, after);
+		}
+		return false;
+	}
+	a->down_pending = false;
+	a->down_tries = 0;
+	a->started = false;
+	return true;
+}
+
+static bool
 power_down_one(struct amplifier *a)
 {
 	uint16_t value = 0, after = 0;
 	bool down;
 
+	if (amp_family == AMP_FS19XX) {
+		return fs_power_down_one(a);
+	}
 	a->down_pending = true;
 	a->down_tries++;
 	if (!register_read(a->address, AW_SYSCTRL, &value)) {
@@ -734,6 +854,517 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+static uint16_t
+le16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint16_t
+fs_audioctrl_val(uint16_t devid, uint8_t vol)
+{
+	return (uint16_t)(((uint16_t)vol << 8) | (((devid >> 8) == 0x17) ? 0x80u : 0xc0u));
+}
+
+/* Sample-rate nibble for reg 0x17[15:12] from Garnet fs19xx_dlkm.ko fs19xx_get_srate_bits() (0x3ddc). */
+static uint16_t
+fs_srate_bits(uint32_t rate_hz)
+{
+	switch (rate_hz) {
+	case 8000:   return 1u;
+	case 16000:  return 3u;
+	case 32000:  return 7u;
+	case 44100:  return 8u;
+	case 48000:  return 9u;
+	case 88200:  return 10u;
+	case 96000:  return 11u;
+	case 176400: return 12u;
+	case 192000: return 13u;
+	default:     return 9u;
+	}
+}
+
+/* Exact PLL table from Garnet fs19xx_dlkm.ko .rodata+0x1660 (11 entries). */
+static bool
+fs_pll_for_bclk(uint32_t bclk_hz, uint16_t *a1, uint16_t *a2, uint16_t *a3)
+{
+	static const struct {
+		uint32_t bclk;
+		uint16_t a1, a2, a3;
+	} table[] = {
+		{   256000u, 0x0260, 0x0540, 0x0001 },
+		{   512000u, 0x0260, 0x0540, 0x0002 },
+		{  1024000u, 0x0260, 0x0540, 0x0004 },
+		{  1024032u, 0x0160, 0x0380, 0x0004 },
+		{  1411200u, 0x0260, 0x0460, 0x0005 },
+		{  1536000u, 0x0260, 0x0540, 0x0006 },
+		{  2048032u, 0x0160, 0x0380, 0x0008 },
+		{  2822400u, 0x0260, 0x0460, 0x000a },
+		{  3072000u, 0x0260, 0x0540, 0x000c },
+		{  6144000u, 0x0260, 0x0540, 0x0018 },
+		{ 12288000u, 0x0260, 0x02a0, 0x0018 },
+	};
+
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (table[i].bclk == bclk_hz) {
+			*a1 = table[i].a1;
+			*a2 = table[i].a2;
+			*a3 = table[i].a3;
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint32_t
+fs_effective_rate(void)
+{
+	if (fs_rate_hz != 0) {
+		return fs_rate_hz;
+	}
+	return (hakios_board()->speaker.sound_lpaif == 3u) ? 96000u : 48000u;
+}
+
+static uint32_t
+fs_effective_bclk(void)
+{
+	if (fs_bclk_hz != 0) {
+		return fs_bclk_hz;
+	}
+	if (hakios_board()->speaker.sound_lpaif == 3u) {
+		/* Voice calls on FS1945 drive LPASS TDM at 4 slots x 16-bit x 96 kHz = 6.144 MHz
+		 * (voice.c), whereas media playback drives 4 slots x 32-bit x 96 kHz = 12.288 MHz. */
+		return voice_route_active ? 6144000u : 12288000u;
+	}
+	return 3072000u;
+}
+
+static bool
+fs_write_i2s_and_pll(uint8_t address, uint32_t rate_hz, uint32_t bclk_hz)
+{
+	uint16_t i2s = 0, a1 = 0x0260, a2 = 0x02a0, a3 = 0x0018;
+	uint16_t srate_bits = fs_srate_bits(rate_hz);
+	bool ok;
+
+	if (!fs_pll_for_bclk(bclk_hz, &a1, &a2, &a3)) {
+		say("speaker: FS19xx %#x: unsupported BCLK %u Hz, using 12.288 MHz PLL fallback\n", address, bclk_hz);
+	}
+	if (!register_read(address, FS_REG_I2SCTRL, &i2s)) {
+		return false;
+	}
+	i2s = (uint16_t)((i2s & 0x07ffu) | (srate_bits << 12) | (1u << 11));
+	if (!register_write(address, FS_REG_I2SCTRL, i2s)) {
+		return false;
+	}
+	ok = register_write(address, FS_REG_ACCESS_KEY, FS_KEY_UNLOCK) &&
+	    register_write(address, FS_REG_PLLCTRL1, a1) &&
+	    register_write(address, FS_REG_PLLCTRL2, a2) &&
+	    register_write(address, FS_REG_PLLCTRL3, a3);
+	(void)register_write(address, FS_REG_ACCESS_KEY, FS_KEY_LOCK);
+	return ok;
+}
+
+/* CRC-16-IBM/ARC (poly 0xa001, init 0), matching Garnet fs19xx_dlkm.ko fsm_parse_preset() (.rodata+0x1440). */
+static uint16_t
+fs_crc16(const uint8_t *buf, uint64_t len)
+{
+	uint16_t crc = 0;
+
+	for (uint64_t i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (unsigned b = 0; b < 8; b++) {
+			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0xa001u) : (uint16_t)(crc >> 1);
+		}
+	}
+	return crc;
+}
+
+/* Apply one command entry using Garnet fs19xx_dlkm.ko fsm_reg_update_bits() / fsm_reg_case() encoding. */
+static bool
+fs_apply_reg_cmd(uint8_t address, uint16_t cmd, uint16_t val)
+{
+	if (cmd >= 0x1000u && (cmd & 0x0f00u) == 0x0f00u) {
+		uint16_t op = (uint16_t)(cmd >> 12);
+
+		if (op == 1u) {
+			uint32_t ms = val > 100u ? 100u : val;
+
+			if (ms != 0) {
+				wait_ms(ms);
+			}
+			return true;
+		}
+		if (op == 2u) {
+			/* Not used in Garnet fs19xx.fsm; accept cleanly. */
+			return true;
+		}
+		return true;
+	}
+	if ((cmd & 0xff00u) >= 0xf000u && (cmd & 0x0f00u) == 0x0000u) {
+		return register_write(address, (uint8_t)(cmd & 0xffu), val);
+	}
+	{
+		uint8_t reg = (uint8_t)(cmd & 0xffu);
+		uint32_t pos = (cmd >> 8) & 0xfu;
+		uint32_t len = (cmd >> 12) & 0xfu;
+		uint16_t mask = (uint16_t)((((1u << (len + 1u)) - 1u) << pos) & 0xffffu);
+		uint16_t cur = 0, next;
+
+		if (!register_read(address, reg, &cur)) {
+			return false;
+		}
+		next = (uint16_t)((cur & ~mask) | (((uint32_t)val << pos) & mask));
+		return register_write(address, reg, next);
+	}
+}
+
+/* Validate and apply INFO (tcoef -> 0x14), REG_COMMON, and REG_SCENE[0x0001] from fs19xx.fsm. */
+static bool
+fs_apply_fsm_for_amp(const struct amplifier *a, uint16_t devid, const uint8_t *fsm, uint64_t size,
+    uint16_t *tcoef_out, unsigned *common_applied, unsigned *scene_applied)
+{
+	uint16_t hdr_sz, hdr_crc, calc_crc, ndev;
+
+	*tcoef_out = 0;
+	*common_applied = 0;
+	*scene_applied = 0;
+	if (fsm == NULL || size < 0x20 || size > FS_FSM_MAX_SIZE) {
+		return false;
+	}
+	hdr_sz = le16(fsm + 0x16);
+	hdr_crc = le16(fsm + 0x18);
+	ndev = le16(fsm + 0x1a);
+	if (hdr_sz != size || ndev == 0 || ndev > FS_FSM_MAX_DEVS || 0x1cULL + (uint64_t)ndev * 4ULL > size) {
+		say("speaker: FS19xx %s: invalid fs19xx.fsm header (size=%llu hdr_sz=%u ndev=%u)\n",
+		    a->where, (unsigned long long)size, hdr_sz, ndev);
+		return false;
+	}
+	calc_crc = fs_crc16(fsm + 0x1a, size - 0x1a);
+	if (calc_crc != hdr_crc) {
+		say("speaker: FS19xx %s: fs19xx.fsm CRC mismatch (got 0x%04x, expected 0x%04x)\n",
+		    a->where, calc_crc, hdr_crc);
+		return false;
+	}
+	for (unsigned d = 0; d < ndev; d++) {
+		uint16_t dev_off = le16(fsm + 0x1c + d * 4);
+		uint16_t idx_type = le16(fsm + 0x1c + d * 4 + 2);
+		uint16_t addr, dev_type, first_rel;
+		uint64_t base;
+		unsigned n_idx;
+		int info_idx = -1, common_idx = -1, scene_idx = -1;
+
+		if (idx_type != 0 || (uint64_t)dev_off + 0x2cULL > size) {
+			continue;
+		}
+		addr = le16(fsm + dev_off + 0x1e);
+		dev_type = le16(fsm + dev_off + 0x20);
+		if (addr != a->address || (dev_type >> 8) != (devid >> 8)) {
+			continue;
+		}
+		base = (uint64_t)dev_off + 0x28ULL;
+		first_rel = le16(fsm + base);
+		if (first_rel < 4 || (first_rel % 4) != 0 || base + first_rel > size) {
+			say("speaker: FS19xx %s: malformed fs19xx.fsm device index\n", a->where);
+			return false;
+		}
+		n_idx = first_rel / 4u;
+		for (unsigned k = 0; k < n_idx; k++) {
+			uint16_t typ = le16(fsm + base + k * 4 + 2);
+
+			if (typ == FS_FSM_TYPE_INFO) {
+				info_idx = (int)k;
+			} else if (typ == FS_FSM_TYPE_COMMON) {
+				common_idx = (int)k;
+			} else if (typ == FS_FSM_TYPE_SCENE) {
+				scene_idx = (int)k;
+			}
+		}
+		if (info_idx >= 0) {
+			uint16_t rel = le16(fsm + base + (unsigned)info_idx * 4);
+			uint64_t off = base + rel;
+
+			if (off + 6ULL > size) {
+				return false;
+			}
+			*tcoef_out = le16(fsm + off + 4);
+			if (!register_write(a->address, FS_REG_TCOEF, (uint16_t)(*tcoef_out << 1))) {
+				return false;
+			}
+		}
+		if (common_idx >= 0) {
+			uint16_t rel = le16(fsm + base + (unsigned)common_idx * 4);
+			uint64_t off = base + rel;
+			uint16_t count;
+
+			if (off + 2ULL > size) {
+				return false;
+			}
+			count = le16(fsm + off);
+			if (off + 2ULL + (uint64_t)count * 4ULL > size) {
+				return false;
+			}
+			for (unsigned j = 0; j < count; j++) {
+				uint16_t cmd = le16(fsm + off + 2 + j * 4);
+				uint16_t val = le16(fsm + off + 2 + j * 4 + 2);
+
+				if (!fs_apply_reg_cmd(a->address, cmd, val)) {
+					return false;
+				}
+				(*common_applied)++;
+			}
+		}
+		if (scene_idx >= 0) {
+			uint16_t rel = le16(fsm + base + (unsigned)scene_idx * 4);
+			uint64_t off = base + rel;
+			uint16_t count;
+
+			if (off + 2ULL > size) {
+				return false;
+			}
+			count = le16(fsm + off);
+			if (off + 2ULL + (uint64_t)count * 6ULL > size) {
+				return false;
+			}
+			for (unsigned j = 0; j < count; j++) {
+				uint16_t mask = le16(fsm + off + 2 + j * 6);
+				uint16_t cmd = le16(fsm + off + 2 + j * 6 + 2);
+				uint16_t val = le16(fsm + off + 2 + j * 6 + 4);
+
+				if ((mask & fs_scene_mask) == 0) {
+					continue;
+				}
+				if (!fs_apply_reg_cmd(a->address, cmd, val)) {
+					return false;
+				}
+				(*scene_applied)++;
+			}
+		}
+		return true;
+	}
+	say("speaker: FS19xx %s: no matching entry in fs19xx.fsm for addr %#x DEVID 0x%04x\n",
+	    a->where, a->address, devid);
+	return false;
+}
+
+void
+hakios_speaker_set_format(uint32_t rate_hz, uint32_t bclk_hz)
+{
+	fs_rate_hz = rate_hz;
+	fs_bclk_hz = bclk_hz;
+}
+
+void
+hakios_speaker_set_fsm(const uint8_t *fsm, uint64_t size)
+{
+	fs_fsm_data = fsm;
+	fs_fsm_size = size;
+}
+
+static bool fs_probe_bus(unsigned *found_out);
+
+bool
+hakios_speaker_is_fs19xx(void)
+{
+	for (unsigned w = 0; w < 50 && probe_active; w++) {
+		wait_ms(10);
+	}
+	if (amp_family != AMP_NONE) {
+		return amp_family == AMP_FS19XX;
+	}
+	if (detected_family != AMP_NONE) {
+		return detected_family == AMP_FS19XX;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0 || !wired()) {
+		return false;
+	}
+	if (tlmm == 0) {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+	release_resets();
+	{
+		uint16_t probe_id = 0;
+
+		if (register_read(amplifiers[0].address, AW_ID, &probe_id) && (probe_id == 0xffff || probe_id == 0x0000)) {
+			wait_ms(2);
+			(void)register_read(amplifiers[0].address, AW_ID, &probe_id);
+		}
+		if (probe_id == AW_ID_AW88261) {
+			detected_family = AMP_AW88261;
+			return false;
+		}
+		if (fs_probe_bus(NULL)) {
+			detected_family = AMP_FS19XX;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+fs_probe_bus(unsigned *found_out)
+{
+	unsigned found = 0;
+
+	for (unsigned i = 0; i < 2; i++) {
+		uint16_t id = 0;
+
+		fs_present[i] = false;
+		fs_devid[i] = 0;
+		if (!register_read(amplifiers[i].address, FS_REG_DEVID, &id)) {
+			continue;
+		}
+		for (unsigned retry = 0; retry < 2 && (id == 0xffff || id == 0x0000); retry++) {
+			wait_ms(2);
+			(void)register_read(amplifiers[i].address, FS_REG_DEVID, &id);
+		}
+		if (fs_is_fs19xx_id(id)) {
+			fs_present[i] = true;
+			fs_devid[i] = id;
+			found++;
+		}
+	}
+	if (found_out != NULL) {
+		*found_out = found;
+	}
+	return found > 0;
+}
+
+static bool
+fs_prepare_all(void)
+{
+	unsigned ready = 0, with_fsm = 0;
+	uint32_t rate_hz = fs_effective_rate();
+	uint32_t bclk_hz = fs_effective_bclk();
+
+	amp_family = AMP_FS19XX;
+	say("speaker: detected FS19xx/FS1945 (FourSemi) instead of AW88261 (fmt=%u Hz, bclk=%u Hz, fsm=%s)\n",
+	    rate_hz, bclk_hz, (fs_fsm_data != NULL && fs_fsm_size > 0) ? "present" : "missing");
+	if (fs_fsm_data == NULL || fs_fsm_size == 0) {
+		say("speaker: WARNING: vendor fs19xx.fsm preset/calibration is missing; using verified fs19xx_dlkm.ko base init only "
+		    "(pull /vendor/firmware/fs19xx.fsm from an FS1945 unit for full preset & speaker protection)\n");
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		uint16_t v = 0, tcoef = 0;
+		unsigned n_common = 0, n_scene = 0;
+		bool inited = false, ok;
+
+		fs_fsm_applied[i] = false;
+		if (!fs_present[i]) {
+			a->prepared = false;
+			continue;
+		}
+		say("speaker: detected FS1945/FS19xx %s: DEVID 0x%04x, %s\n", a->where, fs_devid[i], fs_amplifier_name(fs_devid[i]));
+		a->prepared = true;
+		for (unsigned tries = 0; tries < 5 && !inited; tries++) {
+			(void)register_write(a->address, FS_REG_SYSCTRL, 0x0002);
+			(void)register_read(a->address, FS_REG_SYSCTRL, &v);
+			wait_ms(15);
+			(void)register_write(a->address, FS_REG_SYSCTRL, 0x0001);
+			if (register_read(a->address, FS_REG_ANASTAT, &v) && (v == 0x0003 || v == 0x0300)) {
+				inited = true;
+			}
+		}
+		if (!inited) {
+			say("speaker: FS19xx %s: init check failed (0x0e = 0x%04x, expected 0x0003/0x0300)\n", a->where, v);
+			power_down_now("FS19xx soft-reset did not settle");
+			return false;
+		}
+		if (fs_fsm_data != NULL && fs_fsm_size > 0) {
+			if (fs_apply_fsm_for_amp(a, fs_devid[i], fs_fsm_data, fs_fsm_size, &tcoef, &n_common, &n_scene)) {
+				fs_fsm_applied[i] = true;
+				with_fsm++;
+				say("speaker: FS19xx %s: applied fs19xx.fsm (tcoef=%u, 0x14=0x%04x, common=%u, scene0=%u)\n",
+				    a->where, tcoef, (uint16_t)(tcoef << 1), n_common, n_scene);
+			} else {
+				say("speaker: WARNING: FS19xx %s: fs19xx.fsm not applied; continuing with base init\n", a->where);
+			}
+		}
+		ok = register_write(a->address, FS_REG_DACCTRL, FS_DAC_MUTE);
+		wait_ms(10);
+		if (ok) {
+			ok = fs_write_i2s_and_pll(a->address, rate_hz, bclk_hz);
+		}
+		if (ok) {
+			fs_vol[i] = 0;
+			ok = register_write(a->address, FS_REG_AUDIOCTRL, fs_audioctrl_val(fs_devid[i], 0));
+		}
+		if (!ok) {
+			power_down_now("FS19xx base init write failed");
+			return false;
+		}
+		ready++;
+	}
+	if (ready == 0) {
+		return false;
+	}
+	say("speaker: FS19xx init complete on %u amplifier(s) (muted, standby; fs19xx.fsm applied on %u/%u, %u Hz, %u Hz BCLK)\n",
+	    ready, with_fsm, ready, rate_hz, bclk_hz);
+	return true;
+}
+
+static bool
+fs_start_all(void)
+{
+	unsigned locked = 0;
+	uint32_t rate_hz = fs_effective_rate();
+	uint32_t bclk_hz = fs_effective_bclk();
+
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		uint16_t st = 0, id = 0, r10 = 0, r11 = 0, r14 = 0, r16 = 0, r17 = 0, r1a = 0, r1c = 0, r30 = 0, r4c = 0;
+		unsigned tries;
+
+		if (!fs_present[i] || (voice_route_active && voice_route_earpiece && i == 1)) {
+			continue;
+		}
+		a->started = true;
+		/* Follow Garnet fs19xx_dlkm.ko fs19xx_start_up() order: 0x17 + PLL -> 0x11 -> 0x10 -> 0x16 -> 0x30 -> 0x4c. */
+		if (!fs_write_i2s_and_pll(a->address, rate_hz, bclk_hz) ||
+		    !register_write(a->address, FS_REG_ANACTRL, 0x00ef) ||
+		    !register_write(a->address, FS_REG_SYSCTRL, 0x0000) ||
+		    !register_write(a->address, FS_REG_AUDIOCTRL, fs_audioctrl_val(fs_devid[i], fs_vol[i])) ||
+		    !register_write(a->address, FS_REG_DACCTRL, FS_DAC_MUTE)) {
+			power_down_now("FS19xx power-on write failed");
+			return false;
+		}
+		wait_ms(30);
+		for (tries = 0; tries < 40; tries++) {
+			if (register_read(a->address, FS_REG_STATUS, &st) && (st & FS_STAT_PLLS)) {
+				break;
+			}
+			wait_ms(10);
+		}
+		if ((st & FS_STAT_PLLS) == 0) {
+			say("speaker: FS19xx %s: PLL did not lock (status 0x%04x)\n", a->where, st);
+			power_down_now("FS19xx PLL did not lock");
+			return false;
+		}
+		if (!register_write(a->address, FS_REG_DACCTRL, FS_DAC_UNMUTE)) {
+			power_down_now("FS19xx unmute write failed");
+			return false;
+		}
+		wait_ms(10);
+		if (register_read(a->address, FS_REG_TSCTRL, &r4c) && !(r4c & 0x0008u)) {
+			(void)register_write(a->address, FS_REG_TSCTRL, (uint16_t)(r4c | 0x0008u));
+		}
+		(void)register_read(a->address, FS_REG_DEVID, &id);
+		(void)register_read(a->address, FS_REG_SYSCTRL, &r10);
+		(void)register_read(a->address, FS_REG_ANACTRL, &r11);
+		(void)register_read(a->address, FS_REG_TCOEF, &r14);
+		(void)register_read(a->address, FS_REG_AUDIOCTRL, &r16);
+		(void)register_read(a->address, FS_REG_I2SCTRL, &r17);
+		(void)register_read(a->address, 0x1a, &r1a);
+		(void)register_read(a->address, 0x1c, &r1c);
+		(void)register_read(a->address, FS_REG_DACCTRL, &r30);
+		(void)register_read(a->address, FS_REG_TSCTRL, &r4c);
+		say("speaker: FS19xx %s RUNNING (st=%04x id=%04x 10=%04x 11=%04x 14=%04x 16=%04x 17=%04x 1a=%04x 1c=%04x 30=%04x 4c=%04x fsm=%s)\n",
+		    a->where, st, id, r10, r11, r14, r16, r17, r1a, r1c, r30, r4c, fs_fsm_applied[i] ? "yes" : "no");
+		locked++;
+	}
+	return locked > 0;
+}
+
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
@@ -749,12 +1380,34 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
 	broken = false;
+	amp_family = AMP_NONE;
+	fs_present[0] = fs_present[1] = false;
+	fs_fsm_applied[0] = fs_fsm_applied[1] = false;
 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
 	show_pins();
 	release_resets();
+	if (acf == NULL || size == 0) {
+		if (fs_probe_bus(NULL)) {
+			return fs_prepare_all();
+		}
+		return false;
+	}
 	if (!acf_profiles(acf, size)) {
 		return false;
 	}
+	/* Probe AW88261 (0x2113) first; if not present, auto-detect FourSemi FS19xx/FS1945 at reg 0x03. */
+	{
+		uint16_t probe_id = 0;
+
+		if (register_read(amplifiers[0].address, AW_ID, &probe_id) && (probe_id == 0xffff || probe_id == 0x0000)) {
+			wait_ms(2);
+			(void)register_read(amplifiers[0].address, AW_ID, &probe_id);
+		}
+		if (probe_id != AW_ID_AW88261 && fs_probe_bus(NULL)) {
+			return fs_prepare_all();
+		}
+	}
+	amp_family = AMP_AW88261;
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t id = 0, h4 = 0, h3 = 0, l4 = 0, l3 = 0, icalk_bits, vcalk_bits;
@@ -840,6 +1493,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (amp_family == AMP_FS19XX) {
+		return !broken && fs_start_all();
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -854,6 +1510,9 @@ hakios_speaker_start(void)
 		uint16_t status = 0, interrupts = 0;
 		unsigned tries;
 
+		if (voice_route_active && voice_route_earpiece && i == 1) {
+			continue;               /* earpiece routes top amp (0x34) only; keep bottom (0x35) powered down */
+		}
 		if (broken || !a->prepared) {
 			return false;
 		}
@@ -922,20 +1581,55 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	if (amp_family == AMP_FS19XX) {
+		uint32_t atten = below / FS_VOL_STEP_EIGHTHS;
+		uint8_t vol = atten >= FS_VOL_NO_FSM_MAX ? 0 : (uint8_t)(FS_VOL_NO_FSM_MAX - atten);
+
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+
+			if (broken || !fs_present[i] || !a->started) {
+				continue;
+			}
+			if (!register_write(a->address, FS_REG_AUDIOCTRL, fs_audioctrl_val(fs_devid[i], vol))) {
+				power_down_now("FS19xx volume write failed");
+				return false;
+			}
+			fs_vol[i] = vol;
+			say("speaker: FS19xx %s: volume reg 0x16 <- 0x%04x (%s0x%02x)\n", a->where,
+			    fs_audioctrl_val(fs_devid[i], vol),
+			    fs_fsm_applied[i] ? "fs19xx.fsm active, capped at " : "capped without fs19xx.fsm at ",
+			    FS_VOL_NO_FSM_MAX);
+		}
+		return hakios_speaker_healthy();
+	}
+
+	unsigned started_count = 0;
+
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
 
-		if (broken || !a->started) {
+		if (broken) {
 			return false;
 		}
+		if (!a->started) {
+			if (voice_route_earpiece && i == 1) {
+				continue; /* earpiece mode intentionally leaves bottom speaker (0x35) off */
+			}
+			return false;
+		}
+		started_count++;
 		if (target > VOLUME_LOWEST) {
 			target = VOLUME_LOWEST;
 		}
 		say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
 		    a->where, target / 8, target % 8 * 125, (target - a->volume_at) / 8, (target - a->volume_at) % 8 * 125, step_ms);
 	}
-	/* both together, a step every step_ms, the status looked at after every step */
+	if (started_count == 0) {
+		return false;
+	}
+	/* started amplifiers together, a step every step_ms, the status looked at after every step */
 	for (;;) {
 		bool moved = false;
 
@@ -943,6 +1637,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 			struct amplifier *a = &amplifiers[i];
 			uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below, next;
 
+			if (!a->started) {
+				continue;
+			}
 			if (target > VOLUME_LOWEST) {
 				target = VOLUME_LOWEST;
 			}
@@ -975,6 +1672,25 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (amp_family == AMP_FS19XX) {
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t st = 0;
+
+			if (broken) {
+				return false;
+			}
+			if (!fs_present[i] || !a->started) {
+				continue;
+			}
+			if (!register_read(a->address, FS_REG_STATUS, &st) || (st & FS_STAT_PLLS) == 0) {
+				say("speaker: FS19xx %s: unhealthy status 0x%04x\n", a->where, st);
+				power_down_now("FS19xx lost PLL lock or stopped answering");
+				return false;
+			}
+		}
+		return true;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -1020,6 +1736,29 @@ uint32_t
 hakios_speaker_monitor(bool tell)
 {
 	uint32_t wanted = 0;
+
+	if (amp_family == AMP_FS19XX) {
+		if (tell) {
+			for (unsigned i = 0; i < 2; i++) {
+				uint16_t st = 0, r10 = 0, aud = 0, i2s = 0, r1a = 0, r1c = 0, dac = 0, r4c = 0;
+
+				if (broken || !fs_present[i] || !amplifiers[i].started) {
+					continue;
+				}
+				(void)register_read(amplifiers[i].address, FS_REG_STATUS, &st);
+				(void)register_read(amplifiers[i].address, FS_REG_SYSCTRL, &r10);
+				(void)register_read(amplifiers[i].address, FS_REG_AUDIOCTRL, &aud);
+				(void)register_read(amplifiers[i].address, FS_REG_I2SCTRL, &i2s);
+				(void)register_read(amplifiers[i].address, 0x1a, &r1a);
+				(void)register_read(amplifiers[i].address, 0x1c, &r1c);
+				(void)register_read(amplifiers[i].address, FS_REG_DACCTRL, &dac);
+				(void)register_read(amplifiers[i].address, FS_REG_TSCTRL, &r4c);
+				say("speaker: FS19xx %s: [st=%04x 10=%04x 16=%04x 17=%04x 1a=%04x 1c=%04x 30=%04x 4c=%04x]\n",
+				    amplifiers[i].where, st, r10, aud, i2s, r1a, r1c, dac, r4c);
+			}
+		}
+		return 0;
+	}
 
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
@@ -1079,6 +1818,18 @@ hakios_speaker_stop(void)
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
 	}
+	if (amp_family == AMP_FS19XX) {
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+
+			if (!fs_present[i] || !a->started) {
+				continue;
+			}
+			say("speaker: FS19xx %s is stopped (fs19xx_shut_down)\n", a->where);
+			(void)fs_power_down_one(a);
+		}
+		return;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 
@@ -1105,6 +1856,135 @@ hakios_speaker_stop(void)
 		}
 		a->started = false;
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	}
+}
+
+/*
+ * Switch Garnet's smart-PA routing between idle/music, voice earpiece (handset), and voice speakerphone.
+ * Live Garnet call probe (2026-12-28) proved:
+ *   - Earpiece: aw_dev_0 (0x34) = Receiver profile (prof=10, safer 0x05=0x1054, 0x04=0x32c0),
+ *               aw_dev_1 (0x35) = OFF, spksw (GPIO 106) = HIGH (1).
+ *   - Speakerphone: 0x34 + 0x35 = Voice/Music profile, spksw (GPIO 106) = LOW (0).
+ *   - FS1945 (fs19xx.fsm): SCENE[0x8000] handset (15) on 0x34, SCENE[0x0002] voice (1), SCENE[0x0001] music (0).
+ */
+bool
+hakios_speaker_voice_route(bool active, bool speakerphone)
+{
+	const struct hakios_board *b = hakios_board();
+	bool earpiece = active && !speakerphone;
+
+	voice_route_active = active;
+	voice_route_earpiece = earpiece;
+	fs_scene_mask = !active ? FS_SCENE_MUSIC : speakerphone ? FS_SCENE_VOICE : FS_SCENE_HANDSET;
+
+	if (b->speaker.spksw != 0 && tlmm != 0) {
+		wr(GPIO_IO(b->speaker.spksw), earpiece ? 2u : 0u);
+		wr(GPIO_CFG(b->speaker.spksw), CFG_OUTPUT);
+	}
+	if (amp_family == AMP_FS19XX) {
+		if (earpiece && fs_present[1] && amplifiers[1].started) {
+			(void)fs_power_down_one(&amplifiers[1]);
+		}
+		say("speaker: FS19xx voice route -> %s (spksw gpio%u=%s, scene_mask=%#x cached, 0x35=%s)\n",
+		    !active ? "IDLE/MUSIC" : earpiece ? "EARPIECE" : "SPEAKERPHONE",
+		    b->speaker.spksw, earpiece ? "HIGH" : "LOW", fs_scene_mask, earpiece ? "OFF" : "ON");
+		return true;
+	}
+	if (amp_family == AMP_AW88261 && amplifiers[0].prepared) {
+		struct amplifier *a0 = &amplifiers[0];
+		const uint16_t (*prof)[2] = (earpiece && a0->rcv_count > 0) ? a0->rcv_profile : a0->profile;
+		unsigned count = (earpiece && a0->rcv_count > 0) ? a0->rcv_count : a0->count;
+
+		if (earpiece && amplifiers[1].started) {
+			(void)sysctrl(&amplifiers[1], SYSCTRL_ULS_HMUTE, true);
+			(void)sysctrl(&amplifiers[1], SYSCTRL_HMUTE, true);
+			(void)sysctrl(&amplifiers[1], SYSCTRL_AMPPD, true);
+			(void)sysctrl(&amplifiers[1], SYSCTRL_PWDN, true);
+			amplifiers[1].started = false;
+		}
+		for (unsigned r = 0; r < count; r++) {
+			uint8_t reg = (uint8_t)prof[r][0];
+			uint16_t val = prof[r][1], now = 0;
+
+			if (reg == AW_VSNTM1 || reg == AW_SYSINTM) {
+				continue;       /* keep fuse-derived vcalb and interrupt mask */
+			}
+			if (reg == AW_SYSCTRL) {
+				if (!get(a0, AW_SYSCTRL, &now)) {
+					return false;
+				}
+				val = (uint16_t)((val & ~(SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE | SYSCTRL_ULS_HMUTE)) |
+				    (now & (SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE | SYSCTRL_ULS_HMUTE)));
+			} else if (reg == AW_I2SCTRL3) {
+				val &= (uint16_t)~I2SCTRL3_TXEN;
+			} else if (reg == AW_SYSCTRL2) {
+				/* Keep lowest volume if stopped; otherwise let Receiver's safer floor apply if quieter. */
+				if (!a0->started) {
+					continue;
+				}
+				a0->volume_at = (uint16_t)(((val & 0x3ffu) >> 6) * VOLUME_STEP + (val & 0x3fu));
+				a0->volume_high = val & 0xfc00u;
+				if (a0->volume < a0->volume_at) {
+					val = (uint16_t)(a0->volume_high | (a0->volume_at / VOLUME_STEP) << 6 | a0->volume_at % VOLUME_STEP);
+				} else {
+					continue;
+				}
+			}
+			if (!put(a0, reg, val)) {
+				return false;
+			}
+		}
+		say("speaker: AW88261 voice route -> %s (spksw gpio%u=%s, 0x34=%s, 0x35=%s)\n",
+		    !active ? "IDLE/MUSIC" : earpiece ? "EARPIECE" : "SPEAKERPHONE",
+		    b->speaker.spksw, earpiece ? "HIGH" : "LOW",
+		    (earpiece && a0->rcv_count > 0) ? "Receiver" : "Music",
+		    earpiece ? "OFF" : "ON");
+		return true;
+	}
+	say("speaker: voice route -> %s (spksw gpio%u=%s; amp family=%u not yet prepared)\n",
+	    !active ? "IDLE/MUSIC" : earpiece ? "EARPIECE" : "SPEAKERPHONE",
+	    b->speaker.spksw, earpiece ? "HIGH" : "LOW", (unsigned)amp_family);
+	return true;
+}
+
+void
+hakios_speaker_voice_telemetry(const char *tag)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t spksw_io = (b->speaker.spksw != 0 && tlmm != 0) ? rd(GPIO_IO(b->speaker.spksw)) : 0xffffffffu;
+
+	if (amp_family == AMP_FS19XX) {
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			uint16_t st = 0, sys = 0, vol = 0;
+			if (!fs_present[i]) {
+				continue;
+			}
+			(void)register_read(a->address, FS_REG_STATUS, &st);
+			(void)register_read(a->address, FS_REG_SYSCTRL, &sys);
+			(void)register_read(a->address, FS_REG_AUDIOCTRL, &vol);
+			say("speaker: telem[%s] FS19xx %s started=%d st=0x%04x sys=0x%04x aud=0x%04x spksw_io=0x%x\n",
+			    tag ? tag : "?", a->where, a->started ? 1 : 0, st, sys, vol, spksw_io);
+		}
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		uint16_t st = 0, sint = 0, ctrl = 0, ctrl2 = 0, i2s = 0, i2scfg = 0, hagc = 0, bst = 0;
+
+		if (a->address == 0) {
+			continue;
+		}
+		(void)register_read(a->address, AW_SYSST, &st);
+		(void)register_read(a->address, AW_SYSINT, &sint);
+		(void)register_read(a->address, AW_SYSCTRL, &ctrl);
+		(void)register_read(a->address, AW_SYSCTRL2, &ctrl2);
+		(void)register_read(a->address, 0x06u, &i2s);
+		(void)register_read(a->address, 0x07u, &i2scfg);
+		(void)register_read(a->address, 0x09u, &hagc);
+		(void)register_read(a->address, 0x60u, &bst);
+		say("speaker: telem[%s] AW88261 %s started=%d SYSST=0x%04x SYSINT=0x%04x CTRL=0x%04x CTRL2=0x%04x I2S=0x%04x/0x%04x HAGC=0x%04x BST=0x%04x spksw_io=0x%x\n",
+		    tag ? tag : "?", a->where, a->started ? 1 : 0, st, sint, ctrl, ctrl2, i2s, i2scfg, hagc, bst, spksw_io);
 	}
 }
 
@@ -1161,6 +2041,30 @@ show_amplifiers(void)
 		}
 		found++;
 		say("speaker: the amplifier %s is there: chip ID 0x%04x, %s\n", amplifiers[i].where, id, amplifier_name(id));
+		if (id == AW_ID_AW88261) {
+			detected_family = AMP_AW88261;
+		}
+		if (id != AW_ID_AW88261) {
+			uint16_t fs_id = 0;
+
+			if (register_read(amplifiers[i].address, FS_REG_DEVID, &fs_id) && fs_is_known_id(fs_id)) {
+				if (fs_is_fs19xx_id(fs_id)) {
+					detected_family = AMP_FS19XX;
+				}
+				say("speaker: detected %s at %#x (reg 0x03 DEVID 0x%04x)\n",
+				    fs_amplifier_name(fs_id), amplifiers[i].address, fs_id);
+				static const struct { uint8_t reg; const char *name; } fs_regs[] = {
+					{ FS_REG_STATUS, "status" }, { FS_REG_ANASTAT, "anastat" }, { FS_REG_SYSCTRL, "sysctrl" },
+					{ FS_REG_I2SCTRL, "i2sctrl" }, { FS_REG_DACCTRL, "dacctrl" },
+				};
+				for (unsigned r = 0; r < sizeof(fs_regs) / sizeof(fs_regs[0]); r++) {
+					if (register_read(amplifiers[i].address, fs_regs[r].reg, &value)) {
+						say("speaker:   fs19xx reg 0x%02x (%s) = 0x%04x\n", fs_regs[r].reg, fs_regs[r].name, value);
+					}
+				}
+				continue;
+			}
+		}
 		for (unsigned r = 0; r < sizeof(more) / sizeof(more[0]); r++) {
 			if (register_read(amplifiers[i].address, more[r].reg, &value)) {
 				uint16_t raw = value;
@@ -1215,6 +2119,18 @@ show_amplifiers(void)
 			}
 		}
 		say("speaker: polarity check done (reset restored HIGH, spksw LOW); if still silent, check shared vdd_io/1.8V rail\n");
+	}
+	if (found == 0) {
+		static const uint8_t alt_addrs[2] = { 0x36, 0x37 };
+
+		for (unsigned i = 0; i < 2; i++) {
+			uint16_t fs_id = 0;
+
+			if (register_read(alt_addrs[i], FS_REG_DEVID, &fs_id) && fs_is_known_id(fs_id)) {
+				say("speaker: detected %s at alt addr %#x (reg 0x03 DEVID 0x%04x)\n",
+				    fs_amplifier_name(fs_id), alt_addrs[i], fs_id);
+			}
+		}
 	}
 }
 
@@ -1274,6 +2190,7 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 		show_amplifiers();
 	}
 	say("speaker: done\n");
+	probe_active = false;
 	thread_terminate(current_thread());
 }
 
@@ -1301,7 +2218,10 @@ hakios_speaker_init(void)
 		probe_level = 0;
 		return;
 	}
+	probe_active = true;
 	if (kernel_thread_start(probe_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		probe_active = false;
 	}
 }

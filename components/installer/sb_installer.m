@@ -20,6 +20,7 @@
 #import <objc/message.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -299,7 +300,7 @@ static NSArray *find_ipas(void)
    One line "INSTALL PATH" to its socket; the answer is the worker's lines; status 0 when a "done" line came. */
 #define DAEMON_SOCKET "/var/run/com.ioshyper.installerd.sock"
 
-static void run_helper(NSString *ipa, void (^line)(NSString *), void (^finished)(int))
+static void run_helper_cmd(NSString *cmd, void (^line)(NSString *), void (^finished)(int))
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -314,7 +315,7 @@ static void run_helper(NSString *ipa, void (^line)(NSString *), void (^finished)
 			dispatch_async(dispatch_get_main_queue(), ^{ line(msg); finished(-2); });
 			return;
 		}
-		const char *req = [NSString stringWithFormat:@"INSTALL %@\n", ipa].UTF8String;
+		const char *req = [cmd stringByAppendingString:@"\n"].UTF8String;
 		write(s, req, strlen(req));
 		FILE *f = fdopen(s, "r");
 		char buf[2048];
@@ -328,6 +329,11 @@ static void run_helper(NSString *ipa, void (^line)(NSString *), void (^finished)
 		int status = done ? 0 : 1;
 		dispatch_async(dispatch_get_main_queue(), ^{ finished(status); });
 	});
+}
+
+static void run_helper(NSString *ipa, void (^line)(NSString *), void (^finished)(int))
+{
+	run_helper_cmd([@"INSTALL " stringByAppendingString:ipa], line, finished);
 }
 
 static void show_message(UIViewController *on, NSString *title, NSString *msg)
@@ -519,7 +525,19 @@ static void install_ipa(UIViewController *on, EIPFile *f, void (^changed)(void))
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s
 {
-	return self.scanning || self.files.count ? nil : @"IPA files are looked for in Safari's downloads, Documents, Downloads and other apps' folders.";
+	if (self.scanning) return nil;
+	struct statfs st;
+	NSString *space = nil;
+	if (statfs("/var", &st) == 0) {
+		unsigned long long freeB = (unsigned long long)st.f_bavail * (unsigned long long)st.f_bsize;
+		unsigned long long totalB = (unsigned long long)st.f_blocks * (unsigned long long)st.f_bsize;
+		space = [NSString stringWithFormat:@"Free in /var: %@ of %@.",
+			[NSByteCountFormatter stringFromByteCount:(long long)freeB countStyle:NSByteCountFormatterCountStyleFile],
+			[NSByteCountFormatter stringFromByteCount:(long long)totalB countStyle:NSByteCountFormatterCountStyleFile]];
+	}
+	NSString *hint = self.files.count ? @"Swipe left on an IPA to delete it and free memory." :
+		@"IPA files are looked for in Safari's downloads, Documents, Downloads and other apps' folders.";
+	return space ? [NSString stringWithFormat:@"%@\n%@", hint, space] : hint;
 }
 
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip
@@ -551,9 +569,10 @@ static NSString *button_title(EIPFile *f)
 	NSString *size = [NSByteCountFormatter stringFromByteCount:(long long)f.size countStyle:NSByteCountFormatterCountStyleFile];
 	NSMutableArray *bits = [NSMutableArray array];
 	if (f.busy && f.status) [bits addObject:[f.status stringByAppendingString:@"…"]];
-	/* (the reference, the App Store's list: under the name only the version; while installing, what it is doing) */
-	else [bits addObject:f.version ? [@"Version " stringByAppendingString:f.version] : @"Version unknown"];
-	(void)size;
+	else {
+		[bits addObject:f.version ? [@"Version " stringByAppendingString:f.version] : @"Version unknown"];
+		if (f.size > 0) [bits addObject:size];
+	}
 	c.detailLabel.text = [bits componentsJoinedByString:@" · "];
 	[c.actionButton setTitle:button_title(f) forState:UIControlStateNormal];
 	BOOL done = is_done(f);
@@ -581,6 +600,52 @@ static NSString *button_title(EIPFile *f)
 	EIPCell *c = [tv dequeueReusableCellWithIdentifier:@"app" forIndexPath:ip];
 	[self configure:c with:self.files[ip.row]];
 	return c;
+}
+
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip
+{
+	if (self.scanning || ip.row >= (NSInteger)self.files.count) return NO;
+	return !((EIPFile *)self.files[ip.row]).busy;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)ip
+{
+	return @"Delete IPA";
+}
+
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)ip
+{
+	if (style != UITableViewCellEditingStyleDelete || self.scanning || ip.row >= (NSInteger)self.files.count) return;
+	EIPFile *f = self.files[ip.row];
+	if (f.busy) return;
+	NSString *size = [NSByteCountFormatter stringFromByteCount:(long long)f.size countStyle:NSByteCountFormatterCountStyleFile];
+	NSString *msg = [NSString stringWithFormat:@"Delete %@ (%@) from %@? The installed app, if any, is kept.",
+		f.path.lastPathComponent, size, f.where ?: @"Downloads"];
+	UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Delete IPA File?" message:msg preferredStyle:UIAlertControllerStyleAlert];
+	[a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+	__weak EIPPicker *weak = self;
+	[a addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *act) {
+		__block NSString *error = nil;
+		eip_log([NSString stringWithFormat:@"deleting %@ (%@)", f.path, size]);
+		run_helper_cmd([@"DELETE " stringByAppendingString:f.path], ^(NSString *l) {
+			if ([l hasPrefix:@"error "]) error = [l substringFromIndex:6];
+		}, ^(int status) {
+			EIPPicker *me = weak;
+			if (me == nil) return;
+			if (status == 0) {
+				eip_log([NSString stringWithFormat:@"deleted %@", f.path]);
+				NSMutableArray *left = [me.files mutableCopy];
+				[left removeObjectIdenticalTo:f];
+				me.files = left;
+				[me.tableView reloadData];
+			} else {
+				eip_log([NSString stringWithFormat:@"delete failed %d: %@", status, error ?: @"?"]);
+				show_message(me, [NSString stringWithFormat:@"Could Not Delete %@", f.path.lastPathComponent],
+					error ?: [NSString stringWithFormat:@"The installer stopped (%d).", status]);
+			}
+		});
+	}]];
+	[self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)installTapped:(UIButton *)b

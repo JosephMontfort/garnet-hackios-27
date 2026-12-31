@@ -88,6 +88,7 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
 extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
 extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
 extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
 extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
 extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
 typedef const struct __SCPreferences *SCPreferencesRef;
@@ -217,7 +218,78 @@ struct set_reply {
 };
 #pragma pack(pop)
 
+/* Send right to configd's IPConfiguration kept alive so `net_test cell` can watch MACH_NOTIFY_DEAD_NAME. */
+static mach_port_t dhcp_server = MACH_PORT_NULL;
+static char last_cell_service[128];
+
+/*
+ * Rank en1 "Last" so Wi-Fi (en0) always wins primary interface whenever joined, while en1 remains
+ * primary when Wi-Fi is off (same fix as ios-hyper 12-08 rank1: prevents wifid 60 s disconnect loop).
+ */
 static void
+rank_last(const char *service_id)
+{
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSString *key = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", service_id];
+	NSMutableDictionary *value;
+	CFPropertyListRef old;
+	Boolean ok;
+
+	if (store == NULL) {
+		printf("net_test: rank: no dynamic store: %s\n", SCErrorString(SCError()));
+		return;
+	}
+	old = SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key);
+	value = old != NULL && CFGetTypeID(old) == CFDictionaryGetTypeID() ?
+	    [(__bridge NSDictionary *)old mutableCopy] : [NSMutableDictionary dictionary];
+	if (old != NULL) {
+		CFRelease(old);
+	}
+	value[@"PrimaryRank"] = @"Last";
+	ok = SCDynamicStoreSetValue(store, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
+	printf("net_test: rank: service %s ranked Last (Wi-Fi first): %s\n", service_id,
+	    ok ? "done" : SCErrorString(SCError()));
+	CFRelease(store);
+}
+
+/*
+ * Configure IPv6 Automatic (SLAAC + RDNSS) on IF via a dedicated Setup:/Network/Service/<id>
+ * entry in configd's dynamic store (in-memory only; does not modify preferences.plist or overwrite
+ * the IPv4 DHCP service created by IPConfiguration). Opt-in at boot via modem_v6=1, or manually
+ * via `/hakios/bin/net_test v6store en1`.
+ */
+static bool
+v6store(const char *interface)
+{
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSString *svc = [NSString stringWithFormat:@"hakios-%s-v6", interface];
+	NSDictionary *iface = @{
+		@"DeviceName": @(interface),
+		@"Hardware": @"Ethernet",
+		@"Type": @"Ethernet",
+		@"UserDefinedName": [NSString stringWithFormat:@"Cellular IPv6 (%s)", interface],
+	};
+	NSDictionary *v6 = @{ @"ConfigMethod": @"Automatic" };
+	NSDictionary *svc_meta = @{ @"PrimaryRank": @"Last" };
+	Boolean ok1, ok2, ok3;
+
+	if (store == NULL) {
+		printf("net_test: v6store %s: no dynamic store: %s\n", interface, SCErrorString(SCError()));
+		return false;
+	}
+	ok1 = SCDynamicStoreSetValue(store, (__bridge CFStringRef)[NSString stringWithFormat:@"Setup:/Network/Service/%@/Interface", svc],
+	    (__bridge CFDictionaryRef)iface);
+	ok2 = SCDynamicStoreSetValue(store, (__bridge CFStringRef)[NSString stringWithFormat:@"Setup:/Network/Service/%@/IPv6", svc],
+	    (__bridge CFDictionaryRef)v6);
+	ok3 = SCDynamicStoreSetValue(store, (__bridge CFStringRef)[NSString stringWithFormat:@"Setup:/Network/Service/%@/Service", svc],
+	    (__bridge CFDictionaryRef)svc_meta);
+	printf("net_test: v6store %s: Setup:/Network/Service/%s (IPv6 Automatic, PrimaryRank Last): %s\n",
+	    interface, svc.UTF8String, (ok1 && ok2 && ok3) ? "done" : SCErrorString(SCError()));
+	CFRelease(store);
+	return ok1 && ok2 && ok3;
+}
+
+static bool
 dhcp(const char *interface)
 {
 	static const char *const statuses[] = { "done", "permission denied", "no such interface", "invalid parameter",
@@ -230,12 +302,17 @@ dhcp(const char *interface)
 		struct set_reply reply;
 	} message;
 	kern_return_t result;
+	bool ok = false;
 
 	result = bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server);
 	if (result != KERN_SUCCESS) {
 		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
-		return;
+		return false;
 	}
+	if (dhcp_server != MACH_PORT_NULL && dhcp_server != server) {
+		mach_port_deallocate(mach_task_self(), dhcp_server);
+	}
+	dhcp_server = server;
 	memset(&message, 0, sizeof(message));
 	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
 	message.request.head.msgh_size = sizeof(message.request);
@@ -263,7 +340,19 @@ dhcp(const char *interface)
 		message.reply.service[sizeof(message.reply.service) - 1] = 0;
 		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
 		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
+		if (status == 0) {
+			ok = true;
+			if (strcmp(interface, "en1") == 0) {
+				if (message.reply.service[0] != 0) {
+					strlcpy(last_cell_service, message.reply.service, sizeof(last_cell_service));
+				}
+				if (last_cell_service[0] != 0) {
+					rank_last(last_cell_service);
+				}
+			}
+		}
 	}
+	return ok;
 }
 
 /* ---- resolve, tcp ---------------------------------------------------------------------------------- */
@@ -499,7 +588,7 @@ device_name(void)
 static void
 wifi(void)
 {
-	char arguments[1024] = "";
+	char arguments[4096] = "";
 	size_t size = sizeof(arguments) - 1;
 	double start = seconds();
 	bool wanted = false, there = false;
@@ -545,6 +634,148 @@ wifi(void)
 	}
 	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
 	dhcp("en0");
+}
+
+static bool
+configd_has_service(const char *ifname)
+{
+	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+	NSArray *keys = session ? CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("Setup:/Network/Service/[^/]+/Interface"))) : nil;
+	NSString *want = @(ifname);
+	bool found = false;
+
+	for (NSString *key in keys) {
+		NSDictionary *interface = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+
+		found |= [interface isKindOfClass:NSDictionary.class] && [interface[@"DeviceName"] isEqual:want];
+	}
+	if (session != NULL) {
+		CFRelease(session);
+	}
+	return found;
+}
+
+static void
+cell(void)
+{
+	char arguments[4096] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false, want_v6 = false, there = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strcmp(word, "modem=1") == 0;
+		want_v6 |= strcmp(word, "modem_v6=1") == 0;
+	}
+	if (!wanted) {
+		return;
+	}
+	while (!(there = if_nametoindex("en1") != 0) && seconds() - start < 120) {
+		usleep(500000);
+	}
+	if (!there) {
+		printf("net_test: cell: no en1 after %.0f s: the IPA data path has not come up\n", seconds() - start);
+		return;
+	}
+	printf("net_test: cell: en1 is there after %.1f s\n", seconds() - start);
+	for (int attempt = 0; attempt < 15; attempt++) {
+		mach_port_t server = MACH_PORT_NULL;
+
+		if (configd_has_service("en1")) {
+			printf("net_test: cell: configd already has a network service for en1 after %.1f s\n", seconds() - start);
+			break;
+		}
+		if (bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server) == KERN_SUCCESS) {
+			if (server != MACH_PORT_NULL) {
+				mach_port_deallocate(mach_task_self(), server);
+			}
+			printf("net_test: cell: asking IPConfiguration for DHCP service on en1 (attempt %d)\n", attempt + 1);
+			if (dhcp("en1")) {
+				if (want_v6) {
+					v6store("en1");
+				}
+				usleep(500000);
+				if (configd_has_service("en1") || dhcp_server != MACH_PORT_NULL) {
+					break;
+				}
+			}
+		}
+		usleep(1000000);
+	}
+	start = seconds();
+	while (!show("en1", true) && seconds() - start < 60) {
+		usleep(500000);
+	}
+	printf("net_test: cell: en1 %s after %.1f s\n", show("en1", true) ? "has an IPv4 address" : "has NO IPv4 address", seconds() - start);
+	show("en1", false);
+
+	/*
+	 * Watch configd's dynamic store every 5 s so we detect Jetsam restarts of configd reliably.
+	 * In pre-32 (L39758), Jetsam killed configd[55] (signal 9, ns=1 code=0x11) and launchd restarted
+	 * it, wiping en1's in-memory DHCP service — yet MACH_NOTIFY_DEAD_NAME on
+	 * com.apple.network.IPConfiguration NEVER fired because launchd owns that MachServices receive
+	 * right, not configd. Check whether our service key still exists in the live dynamic store.
+	 */
+	for (unsigned again = 1;;) {
+		sleep(5);
+		SCDynamicStoreRef s = SCDynamicStoreCreate(NULL, CFSTR("net_test watch"), NULL, NULL);
+		if (s == NULL) {
+			/* configd is mid-restart; retry on next tick. */
+			continue;
+		}
+		bool alive = false;
+		if (last_cell_service[0] != 0) {
+			NSString *k1 = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", last_cell_service];
+			NSString *k2 = [NSString stringWithFormat:@"State:/Network/Service/%s/IPv4", last_cell_service];
+			CFPropertyListRef v1 = SCDynamicStoreCopyValue(s, (__bridge CFStringRef)k1);
+			CFPropertyListRef v2 = SCDynamicStoreCopyValue(s, (__bridge CFStringRef)k2);
+			alive = (v1 != NULL || v2 != NULL);
+			if (v1 != NULL) CFRelease(v1);
+			if (v2 != NULL) CFRelease(v2);
+		} else {
+			NSArray *keys = CFBridgingRelease(SCDynamicStoreCopyKeyList(s, CFSTR("Setup:/Network/Service/[^/]+/Interface")));
+			for (NSString *key in keys) {
+				NSDictionary *iface = CFBridgingRelease(SCDynamicStoreCopyValue(s, (__bridge CFStringRef)key));
+				if ([iface isKindOfClass:NSDictionary.class] && [iface[@"DeviceName"] isEqual:@"en1"]) {
+					alive = true;
+					break;
+				}
+			}
+		}
+		CFRelease(s);
+		if (alive) {
+			continue;
+		}
+		printf("net_test: cell: configd lost en1 service (attempt %u, old=%s): re-provisioning\n",
+		    again, last_cell_service[0] ? last_cell_service : "none");
+		last_cell_service[0] = 0;
+		bool reok = false;
+		for (double since = seconds(); !reok && seconds() - since < 600;) {
+			if (if_nametoindex("en1") != 0 && dhcp("en1")) {
+				reok = true;
+				if (want_v6) {
+					v6store("en1");
+				}
+			} else {
+				sleep(2);
+			}
+		}
+		if (!reok) {
+			printf("net_test: cell: no configd for 10 min: en1 left as it is\n");
+			return;
+		}
+		again++;
+		double rstart = seconds();
+		while (!show("en1", true) && seconds() - rstart < 30) {
+			usleep(500000);
+		}
+		printf("net_test: cell: en1 %s after re-provision (%.1f s)\n",
+		    show("en1", true) ? "has an IPv4 address" : "has NO IPv4 address", seconds() - rstart);
+		show("en1", false);
+	}
 }
 
 /* ---- watch ------------------------------------------------------------------------------------------ */
@@ -780,6 +1011,8 @@ main(int argc, char **argv)
 				store(i + 1 < argc && strchr(argv[i + 1], ':') != NULL ? argv[++i] : NULL);
 			} else if (strcmp(step, "dhcp") == 0 && i + 1 < argc) {
 				dhcp(argv[++i]);
+			} else if (strcmp(step, "v6store") == 0 && i + 1 < argc) {
+				v6store(argv[++i]);
 			} else if (strcmp(step, "waitaddr") == 0 && i + 2 < argc) {
 				const char *interface = argv[++i];
 				double start = seconds(), limit = atof(argv[++i]);
@@ -805,12 +1038,19 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "name") == 0) {
 				device_name();
+			} else if (strcmp(step, "cell") == 0) {
+				cell();
 			} else if (strcmp(step, "wifi") == 0) {
 				/* the job com.hakios.wifi is the one of ours every image with configd runs at its start: the
-				 * name goes with it, beside the wait for the radio and not before it */
+				 * name and cellular en1 service setup go with it, beside the wait for the radio and not before it */
 				fflush(stdout);
 				if (fork() == 0) {
 					device_name();
+					fflush(stdout);
+					_exit(0);
+				}
+				if (fork() == 0) {
+					cell();
 					fflush(stdout);
 					_exit(0);
 				}

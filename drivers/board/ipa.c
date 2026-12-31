@@ -33,6 +33,7 @@
  *
  * modem_ipa_data_off=1: none of this. modem_ipa_data_trace=1: a line per packet.
  */
+#include <stdarg.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -46,12 +47,44 @@
 #include <sys/board/ipa.h>
 #include "board.h"
 
+/*
+ * Mirror ipa: lines to the dual-boot loader log as well as printf() (same as mpss.c / ios-hyper),
+ * so IPA data-path setup, immediate commands, QMAP control ACKs, and errors are always visible.
+ */
+extern void loader_log_putc(char c);
+
+static int ipa_say(const char *format, ...) __printflike(1, 2);
+
+static int
+ipa_say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+	int length;
+
+	va_start(list, format);
+	length = vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	printf("%s", line);
+	return length;
+}
+#define printf ipa_say
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 
 static LCK_GRP_DECLARE(ipa_lock_group, "hakios-ipa");
-static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
+/*
+ * Separate RX and TX locks (always acquired in order ipa_rx_lock -> ipa_tx_lock when both are
+ * needed) so uplink TCP ACKs in hakios_ipa_transmit() never stall behind downlink
+ * qmap_rx_parse() -> cell_receive() -> mbuf_allocpacket() -> ifnet_input().
+ */
+static LCK_MTX_DECLARE(ipa_rx_lock, &ipa_lock_group);
+static LCK_MTX_DECLARE(ipa_tx_lock, &ipa_lock_group);
 
 /* ---- the registers ---------------------------------------------------------------------------- */
 
@@ -66,9 +99,9 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
 #define GSI_PHYS_DEFAULT        0x01e04000ull
 #define IPA_REGS_SIZE           0x2000
 #define GSI_FROM                0xc000          /* what is used of the GSI's registers: from the inter-EE masks (0xc01c/0xc020) to the scratch */
-#define GSI_SIZE                (ipa_v5 ? 0x1a000 : 0x7000)
+#define GSI_SIZE                (ipa_v5 ? 0x2c400 : 0x7000)  /* v5: covers EE0 + EE1 (modem crash diagnostics up to 0x37244) */
 
-static bool ipa_v5;
+static bool ipa_v5, ipa_qmap_v5;
 static uint64_t ipa_regs_phys = IPA_REGS_PHYS_DEFAULT, gsi_phys = GSI_PHYS_DEFAULT;
 static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + GSI_FROM */
 
@@ -79,10 +112,20 @@ ipa_rd(uint32_t offset)
 }
 
 static inline void
+ipa_dsb(void)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
+static inline void
 ipa_wr(uint32_t offset, uint32_t value)
 {
 	*(volatile uint32_t *)(ipa_regs + offset) = value;
-	__asm__ volatile ("dsb sy" ::: "memory");
+	ipa_dsb();
 }
 
 static inline uint32_t
@@ -95,7 +138,7 @@ static inline void
 gsi_wr(uint32_t offset, uint32_t value)
 {
 	*(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM)) = value;
-	__asm__ volatile ("dsb sy" ::: "memory");
+	ipa_dsb();
 }
 
 /* The GSI's registers for our execution environment (EE 0; v4.11 vs v5.0+) */
@@ -194,7 +237,7 @@ dma_sync(vm_offset_t virt, size_t size)
 	vm_offset_t from = virt & ~63ul;
 
 	FlushPoC_DcacheRegion(from, ((virt + size + 63) & ~63ul) - from);
-	__asm__ volatile ("dsb sy" ::: "memory");
+	ipa_dsb();
 }
 
 /* ---- the channels ------------------------------------------------------------------------------ */
@@ -236,6 +279,8 @@ struct channel {
 	uint32_t        events;         /* the next event to read (counts up) */
 	bool            started;
 	uint64_t        packets, bytes, dropped, errors;
+	uint32_t        most;           /* the most events found at one asking */
+	uint64_t        full;           /* askings that found every posted slot used: the hardware may have waited for us */
 };
 
 /*
@@ -246,15 +291,18 @@ struct channel {
 static struct channel command = { "command", 5, 0, 7, true, true, false, false, false, 16, 20, 64 };
 #define RECEIVE_BUFFER          16384           /* a page: the IPA aggregates into it */
 static struct channel lan_rx = { "lan-rx", 14, 1, 9, false, false, false, true, false, 16, 9, RECEIVE_BUFFER };
-static struct channel modem_tx = { "modem-tx", 2, 2, 2, true, false, true, false, false, 64, 16, 2048 };
-static struct channel modem_rx = { "modem-rx", 7, 3, 16, false, false, true, true, true, 64, 9, RECEIVE_BUFFER };
+static struct channel modem_tx = { "modem-tx", 2, 2, 2, true, false, true, false, false, 128, 16, 2048 };
+/* 256 slots (4096 B ring, fits 16 KB page): matches Linux / ios-hyper #22 so bursts do not stall modem channels. */
+static struct channel modem_rx = { "modem-rx", 7, 3, 16, false, false, true, true, true, 256, 9, RECEIVE_BUFFER };
 static struct channel *channels[] = { &command, &lan_rx, &modem_tx, &modem_rx };
-#define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
+#define AGGR_LIMIT_KB           14              /* the IPA closes a receive buffer once this much is in it (leaves ~2 KB for next packet in 16 KB page) */
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
 
-static bool ready, trace;
+static bool ready;
+static uint32_t trace_mode;                     /* 0: first 12 RX slots; 1: cap per-packet logs at 32; 2: log every packet */
 static uint32_t mem_offset;                     /* the local memory's offset within the IPA's shared memory */
 static struct dma table, zero;                  /* the tables' page (below) and a page of zeros */
+static uint64_t qmap_v5_rx, qmap_v5_drop;       /* QMAPv5 next-header extension frames accepted / rejected */
 
 static inline vm_offset_t
 slot_virt(const struct channel *ch, uint32_t slot)
@@ -406,14 +454,30 @@ endpoint_program(const struct channel *ch)
 {
 	uint32_t ep = ch->endpoint, value;
 
-	ipa_wr(ENDP_INIT_CFG(ep), 0);                   /* no fragment or checksum offload */
+	/*
+	 * Live Garnet ipc_logging/ipa_regs.log + ipam.ko ipareg_construct_endp_init_cfg_n (0xd306c):
+	 *   IPA_ENDP_INIT_CFG_n_2  = 0xa (CS_OFFLOAD_EN=1 [2:1] | CS_METADATA_HDR_OFFSET=1 [6:3])
+	 *   IPA_ENDP_INIT_CFG_n_18 = 0x2 (CS_OFFLOAD_EN=1 [2:1])
+	 * Leaving EP 2 at 0 makes IPA v5.2's QMAP deaggregator treat the UL header as 4 B instead of 8 B,
+	 * truncating every UL IP packet by 4 B and bouncing its 4 B tail as an exception to lan-rx (EP 11).
+	 */
+	value = 0;
+	if (ipa_v5 && ipa_qmap_v5 && ch->qmap) {
+		value = ch->to_ipa ? 0xau : 0x2u;
+	}
+	ipa_wr(ENDP_INIT_CFG(ep), value);
 	ipa_wr(ENDP_INIT_NAT(ep), 0);                   /* NAT bypassed */
 	value = 0;
 	if (ch->qmap) {
-		value = 4 /* HDR_LEN */ | 1u << 6 /* HDR_OFST_METADATA_VALID, at 0 */;
+		uint32_t hdr_len = (ipa_v5 && ipa_qmap_v5) ? 8u : 4u;
+
+		value = hdr_len /* HDR_LEN */ | 1u << 6 /* HDR_OFST_METADATA_VALID, at 0 */;
 		if (!ch->to_ipa) {
 			/* where the IPA writes the mux id (byte 1) and the packet's length (bytes 2-3) of the header it makes */
 			value |= 1u << 7 /* HDR_OFST_METADATA */ | 1u << 19 /* HDR_OFST_PKT_SIZE_VALID */ | 2u << 20 /* HDR_OFST_PKT_SIZE */;
+		} else if (ipa_v5) {
+			/* Live Garnet ipam.ko (ipc_ipa.log:1128.245409): ofst_pkt_size=2, ofst_pkt_size_valid=0 (HDR_2=0x200048 for QMAPv5) */
+			value |= 2u << 20 /* HDR_OFST_PKT_SIZE */;
 		}
 	}
 	ipa_wr(ENDP_INIT_HDR(ep), value);
@@ -421,15 +485,24 @@ endpoint_program(const struct channel *ch)
 	if (ch->qmap) {
 		value = 1 /* HDR_ENDIANNESS: big */;
 		if (!ch->to_ipa) {
-			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
+			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID */;
+			value |= 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
+			/* Live Garnet ep_reg + ipc_ipa.log:1129.107074: AP_MODEM_RX (ep 18) HDR_EXT=0x000b (pad_align=0) */
+		} else if (ipa_v5) {
+			/* Live Garnet ep_reg + ipc_ipa.log:1128.245415: AP_MODEM_TX (ep 2) HDR_EXT=0x080b (pad_align=2, inc_pad=1, pad_valid=1, BE) */
+			value |= 1u << 1 | 1u << 3 | 2u << 10;
 		}
 	}
 	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
 	if (!ch->to_ipa) {
 		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
 	} else {
-		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); the rest is basic */
-		ipa_wr(ENDP_INIT_MODE(ep), ch->command ? 3 | (uint32_t)lan_rx.endpoint << 4 : 0);
+		if (ipa_v5 && ch->qmap) {
+			/* Extract byte 1 (mux_id) of the big-endian QMAP header for modem routing. */
+			ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), 0x00ff0000u);
+		}
+		/* the command endpoint moves its data to the LAN receive endpoint (DMA mode); live v5.2 ep 2 MODE=0xb0 (dst=11) */
+		ipa_wr(ENDP_INIT_MODE(ep), ch->command ? (3u | (uint32_t)lan_rx.endpoint << 4) : (ipa_v5 ? ((uint32_t)lan_rx.endpoint << 4) : 0u));
 	}
 	if (!ch->to_ipa && ch->aggregate) {
 		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |
@@ -497,8 +570,17 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
 		ch->events++;
 		n++;
 	}
+	if (n > ch->most) {
+		ch->most = n;
+	}
+	if (n >= ch->slots - 1) {
+		ch->full++;
+	}
 	if (n != 0) {
 		gsi_wr(EV_DOORBELL(ch->ring_id), (uint32_t)(ch->event_ring.phys + ((ch->events - 1) % ch->slots) * ELEMENT_SIZE));
+		if (!ch->to_ipa) {
+			channel_doorbell(ch);           /* batch RX replenishment doorbell once per event drain */
+		}
 	}
 	return n;
 }
@@ -556,7 +638,7 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
 		gsi_error(what);
 		return false;
 	}
-	if (trace) {
+	if (trace_mode != 0) {
 		printf("ipa: the command %s (opcode %#x) done, code %u\n", what, opcode, waiting.code);
 	}
 	return true;
@@ -575,9 +657,33 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
  * hashed 0x308, IPv6 0x388/0x408; IPv4 route 0x488/0x508, IPv6 0x588/0x608; the modem's and our
  * headers 0x688, 0x440 bytes in all.
  */
-#define FILTERED_ENDPOINTS      (ipa_v5 ? ((1ull << 2) | (1ull << 7) | (1ull << 10)) : ((1ull << 2) | (1ull << 5) | (1ull << 8)))
-#define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
+/*
+ * IPA v5.2 (Garnet SM7435, hw_type_index = 23, platform_type = 1 MSM) filter bitmap and empty-rule
+ * encoding extracted directly from live /vendor_dlkm/lib/modules/ipam.ko:
+ *   - ipa_init_ep_flt_bitmap (0x6db80) + ipa3_ep_mapping[23]: endpoints {0, 1, 2, 3, 5, 7, 10}
+ *     -> bitmap 0x4af (7 endpoints -> 8 u64 words = 64 B, fits 0x78 B SRAM slot; unshifted on v5.x
+ *     per ipa_fltrt_create_flt_bitmap_v5_0).
+ *   - ipahal_flt_generate_empty_img (0xd71bc) / ipahal_rt_generate_empty_img (0xd6b9c) /
+ *     ipahal_fltrt_allocate_hw_tbl_imgs (0xd7920) -> ipa_fltrt_create_tbl_addr(is_sys=0, 0x1000)
+ *     = ((0x1000 >> 3) << 7) | 1 = 0x10001 (local SRAM empty rule; mpss.c zeroes 0x288..0x3fe8).
+ */
+#define IPA_V52_FILTERED_EPS    0x4afull        /* {0, 1, 2, 3, 5, 7, 10} */
+#define IPA_V5_EMPTY_LCL_ADDR   ((((uint64_t)0x1000u) >> 3) << 7 | 1ull)
+#define FILTERED_ENDPOINTS      (ipa_v5 ? IPA_V52_FILTERED_EPS : ((1ull << 2) | (1ull << 5) | (1ull << 8)))
+#define FILTER_ENTRIES          (ipa_v5 ? 8u : 4u)      /* the bitmap and one per filtering endpoint */
 #define ROUTE_ENTRIES           (ipa_v5 ? 19u : 15u)
+
+static void
+table_image_build(uint64_t *t, uint64_t zero_phys)
+{
+	uint64_t empty = ipa_v5 ? IPA_V5_EMPTY_LCL_ADDR : zero_phys;
+
+	t[0] = 0;                                       /* the zero rule (v4.11 DDR target) */
+	t[1] = ipa_v5 ? FILTERED_ENDPOINTS : (FILTERED_ENDPOINTS << 1); /* v5 drops leading global-filter bit */
+	for (unsigned n = 0; n < ROUTE_ENTRIES; n++) {
+		t[2 + n] = empty;
+	}
+}
 
 static bool
 table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset, uint32_t offset)
@@ -604,12 +710,13 @@ tables_setup(void)
 		uint32_t flags, reserved;
 	} headers;
 
-	t[0] = 0;                                       /* the zero rule */
-	t[1] = ipa_v5 ? FILTERED_ENDPOINTS : (FILTERED_ENDPOINTS << 1); /* v5 removes the leading zero-rule bit shift */
-	for (unsigned n = 0; n < ROUTE_ENTRIES; n++) {
-		t[2 + n] = table.phys;
-	}
+	table_image_build(t, table.phys);
 	dma_sync(table.virt, (2 + ROUTE_ENTRIES) * 8);
+	if (ipa_v5) {
+		printf("ipa: v5.2 tables: flt_bmap %#llx (%u entries, %u B), rt (%u entries, %u B), empty %#llx\n",
+		    (unsigned long long)t[1], FILTER_ENTRIES, FILTER_ENTRIES * 8u,
+		    ROUTE_ENTRIES, ROUTE_ENTRIES * 8u, (unsigned long long)t[2]);
+	}
 	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, ipa_v5 ? 0x528 : 0x508) ||
 	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, ipa_v5 ? 0x5c8 : 0x588, ipa_v5 ? 0x668 : 0x608) ||
 	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
@@ -623,6 +730,9 @@ tables_setup(void)
 		return false;
 	}
 	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, ipa_v5 ? 0x11 : 0x1111);      /* the hashed tables' caches, flushed */
+	if (ipa_v5) {
+		ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0);                    /* IPA v5: clear flush strobe after dsb sy */
+	}
 	return true;
 }
 
@@ -636,10 +746,131 @@ receive_post(struct channel *ch, uint32_t slot)
 	ch->next++;
 }
 
+static void transmit_event(struct channel *ch, const struct event *e, __unused void *context);
+
+/* A frame already in QMAP (its header included) to the modem; with ipa_lock held (the poll's). */
+static bool
+transmit_raw(const uint8_t *frame, size_t length)
+{
+	struct channel *ch = &modem_tx;
+	uint32_t slot;
+
+	if (!ready || length == 0 || length > ch->buffer_size) {
+		return false;
+	}
+	channel_events(ch, transmit_event, NULL);
+	if (ch->next - ch->done >= ch->slots - 1) {
+		ch->dropped++;
+		return false;
+	}
+	slot = ch->next % ch->slots;
+	memcpy((void *)slot_virt(ch, slot), frame, length);
+	dma_sync(slot_virt(ch, slot), length);
+	tre_fill(ch, ch->next, slot_phys(ch, slot), (uint16_t)length, TRE_TYPE_XFER | TRE_IEOT | TRE_BEI);
+	ch->next++;
+	channel_doorbell(ch);
+	return true;
+}
+
 struct receive_context {
 	void            (*receive)(uint8_t mux, const uint8_t *packet, size_t length);
 	unsigned        packets;
 };
+
+#define QMAP_HDR_LEN            4u
+#define QMAP_V5_CSUM_LEN        4u
+#define QMAP_V5_CSUM_TYPE       2u
+#define QMAP_NEXT_HEADER        0x40u
+#define QMAP_CONTROL            0x80u
+
+/*
+ * Parse a QMAPv1 or QMAPv5 (4-byte checksum extension when NEXT_HEADER=0x40 is set) buffer from
+ * the modem. Matches k90-port@28abbda: pkt_len excludes the base and extension headers and includes
+ * trailing padding. Unsupported next-header types, control+next-header, and truncated frames stop
+ * parsing safely (counted in *v5_drops).
+ */
+static void
+qmap_rx_parse(const char *who, const uint8_t *buffer, uint32_t length,
+    void (*receive)(uint8_t mux, const uint8_t *packet, size_t length),
+    void (*send_cmd_ack)(const uint8_t *frame, size_t frame_len, uint8_t cmd_name),
+    uint64_t *packets, unsigned *out_packets, uint64_t *v5_rx, uint64_t *v5_drops)
+{
+	for (uint32_t at = 0; length - at >= QMAP_HDR_LEN;) {
+		uint32_t base = at;
+		uint8_t pad_cd = buffer[at], mux = buffer[at + 1];
+		uint32_t pad = pad_cd & 0x3fu;
+		bool cmd = (pad_cd & QMAP_CONTROL) != 0;
+		bool next_hdr = (pad_cd & QMAP_NEXT_HEADER) != 0;
+		uint32_t packet = (uint32_t)buffer[at + 2] << 8 | buffer[at + 3];
+
+		at += QMAP_HDR_LEN;
+		if (next_hdr) {
+			/* Live Garnet rmnet_core.ko rmnet_map_process_next_hdr_packet (0xcf5c): (byte0 >> 1) & 0x7f == 2 (0x04 or 0x05). */
+			if (cmd || length - at < QMAP_V5_CSUM_LEN || packet <= pad ||
+			    ((buffer[at] >> 1) & 0x7fu) != QMAP_V5_CSUM_TYPE) {
+				if (v5_drops != NULL) {
+					(*v5_drops)++;
+				}
+				if (trace_mode != 0) {
+					printf("ipa: %s: QMAPv5 drop at %u/%u: pad_cd %#x mux %u len %u ext0 %#x\n",
+					    who, base, length, pad_cd, mux, packet, length - at > 0 ? buffer[at] : 0);
+				}
+				break;
+			}
+			at += QMAP_V5_CSUM_LEN; /* checksum verified by BSD stack */
+			if (v5_rx != NULL) {
+				(*v5_rx)++;
+			}
+		}
+		if (packet == 0 || length - at < packet || pad >= packet) {
+			if (next_hdr && v5_drops != NULL) {
+				(*v5_drops)++;
+			}
+			break;
+		}
+		if (!cmd) {
+			if (packets != NULL) {
+				(*packets)++;
+			}
+			if (out_packets != NULL) {
+				(*out_packets)++;
+			}
+			if (receive != NULL) {
+				receive(mux, buffer + at, packet - pad);
+			}
+		} else {
+			/*
+			 * A QMAP command from the modem (flow control etc.): log it and ACK requests
+			 * (command type 0 -> 1), as Linux's rmnet_map_send_ack() and ios-hyper do.
+			 */
+			const uint8_t *c = buffer + at;
+
+			printf("ipa: %s: QMAP COMMAND on mux %u, %u bytes: name %u, type %u; %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			    who, mux, packet, packet >= 1 ? c[0] : 0, packet >= 2 ? c[1] & 3 : 0, packet > 0 ? c[0] : 0,
+			    packet > 1 ? c[1] : 0, packet > 2 ? c[2] : 0, packet > 3 ? c[3] : 0, packet > 4 ? c[4] : 0,
+			    packet > 5 ? c[5] : 0, packet > 6 ? c[6] : 0, packet > 7 ? c[7] : 0);
+			if (packet >= 2 && (c[1] & 3) == 0 && QMAP_HDR_LEN + packet <= 256 && send_cmd_ack != NULL) {
+				send_cmd_ack(buffer + base, QMAP_HDR_LEN + packet, c[0]);
+			}
+		}
+		at += packet;
+	}
+}
+
+static void
+qmap_cmd_ack_send(const uint8_t *frame, size_t frame_len, uint8_t cmd_name)
+{
+	uint8_t ack[256];
+	bool sent;
+
+	memcpy(ack, frame, frame_len);
+	ack[QMAP_HDR_LEN + 1] = (uint8_t)((ack[QMAP_HDR_LEN + 1] & ~3u) | 1u);
+	lck_mtx_lock(&ipa_tx_lock);             /* lock order: ipa_rx_lock (held by poll) -> ipa_tx_lock */
+	sent = transmit_raw(ack, frame_len);
+	lck_mtx_unlock(&ipa_tx_lock);
+	printf("ipa: %s: QMAP command %u acknowledged: %s\n", modem_rx.name, cmd_name,
+	    sent ? "sent" : "NOT SENT");
+}
 
 /* A receive buffer is full (or closed): the QMAP packets in it, one by one; then the slot is posted again. */
 static void
@@ -670,35 +901,21 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 	}
 	dma_sync((vm_offset_t)buffer, length);
 	ch->bytes += length;
-	if (trace) {
-		printf("ipa: %s: slot %u: %u bytes (code %u): %02x %02x %02x %02x %02x %02x %02x %02x ...\n", ch->name, slot, length, e->code,
-		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7]);
+	if (trace_mode >= 2 || (trace_mode == 1 && ch->done <= 32) || (trace_mode == 0 && ch->done <= 12)) {
+		printf("ipa: %s: slot %u: %u bytes (code %u, hdr %02x %02x %02x %02x, body %02x %02x %02x %02x, ev rp %#x wp %#x)\n",
+		    ch->name, slot, length, e->code,
+		    length > 0 ? buffer[0] : 0, length > 1 ? buffer[1] : 0, length > 2 ? buffer[2] : 0, length > 3 ? buffer[3] : 0,
+		    length > 4 ? buffer[4] : 0, length > 5 ? buffer[5] : 0, length > 6 ? buffer[6] : 0, length > 7 ? buffer[7] : 0,
+		    gsi_rd(EV_CNTXT(ch->ring_id, 4)), gsi_rd(EV_CNTXT(ch->ring_id, 6)));
 	}
 	if (ch->qmap) {
-		for (uint32_t at = 0; at + 4 <= length;) {
-			uint32_t pad = buffer[at] & 0x3f, cmd = buffer[at] & 0x80, mux = buffer[at + 1];
-			uint32_t packet = (uint32_t)buffer[at + 2] << 8 | buffer[at + 3];
-
-			if (packet == 0 || at + 4 + packet > length || pad > packet) {
-				break;
-			}
-			if (cmd == 0) {
-				ch->packets++;
-				rc->packets++;
-				if (rc->receive != NULL) {
-					rc->receive((uint8_t)mux, buffer + at + 4, packet - pad);
-				}
-			} else if (trace) {
-				printf("ipa: %s: a QMAP command (%u bytes) on mux %u\n", ch->name, packet, mux);
-			}
-			at += 4 + packet;
-		}
+		qmap_rx_parse(ch->name, buffer, length, rc->receive, qmap_cmd_ack_send,
+		    &ch->packets, &rc->packets, &qmap_v5_rx, &qmap_v5_drop);
 	} else {
 		ch->packets++;                          /* the LAN endpoint: looked at, dropped */
 	}
-	/* the slot posted again -- the one at the ring's next TRE, which is this one while the hardware finishes in order */
+	/* the slot posted again -- doorbell is rung once per drained batch at the end of channel_events() */
 	receive_post(ch, ch->next % ch->slots);
-	channel_doorbell(ch);
 }
 
 static void
@@ -713,44 +930,80 @@ transmit_event(struct channel *ch, const struct event *e, __unused void *context
 	ch->done++;
 }
 
+/*
+ * Build a QMAPv1 (4 B) or QMAPv5 (8 B with 4-byte checksum extension + 4-byte alignment padding)
+ * uplink frame. Matches live Garnet rmnet_core.ko rmnet_map_add_map_header (0xc2b0) and
+ * IPA_ENDP_INIT_HDR_EXT_n_2 = 0x80b (HDR_PAD_TO_ALIGNMENT = 2 -> 4 B, HDR_PAYLOAD_LEN_INC_PADDING = 1).
+ */
+static size_t
+qmap_tx_frame(uint8_t *buffer, uint8_t mux, const void *packet, size_t length, bool qmap_v5)
+{
+	if (qmap_v5) {
+		size_t pad = (4u - (length & 3u)) & 3u;
+		size_t pkt_len = length + pad;
+
+		buffer[0] = (uint8_t)(QMAP_NEXT_HEADER | pad);
+		buffer[1] = mux;
+		buffer[2] = (uint8_t)(pkt_len >> 8);
+		buffer[3] = (uint8_t)pkt_len;
+		buffer[4] = (uint8_t)(QMAP_V5_CSUM_TYPE << 1);
+		buffer[5] = 0;
+		buffer[6] = 0;
+		buffer[7] = 0;
+		memcpy(buffer + QMAP_HDR_LEN + QMAP_V5_CSUM_LEN, packet, length);
+		if (pad > 0) {
+			memset(buffer + QMAP_HDR_LEN + QMAP_V5_CSUM_LEN + length, 0, pad);
+		}
+		return QMAP_HDR_LEN + QMAP_V5_CSUM_LEN + pkt_len;
+	}
+	buffer[0] = 0;                                  /* no pad, not a command */
+	buffer[1] = mux;
+	buffer[2] = (uint8_t)(length >> 8);
+	buffer[3] = (uint8_t)length;
+	memcpy(buffer + QMAP_HDR_LEN, packet, length);
+	return QMAP_HDR_LEN + length;
+}
+
 bool
 hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length)
 {
 	struct channel *ch = &modem_tx;
 	uint32_t slot;
 	uint8_t *buffer;
+	bool qmap_v5 = ipa_v5 && ipa_qmap_v5;
+	size_t pad = qmap_v5 ? ((4u - (length & 3u)) & 3u) : 0u;
+	size_t frame_len = (qmap_v5 ? (QMAP_HDR_LEN + QMAP_V5_CSUM_LEN) : QMAP_HDR_LEN) + length + pad;
 
-	if (!ready || length == 0 || length + 4 > ch->buffer_size) {
+	if (!ready || length == 0 || frame_len > ch->buffer_size) {
 		return false;
 	}
-	lck_mtx_lock(&ipa_lock);
+	lck_mtx_lock(&ipa_tx_lock);
 	if (!ready) {
-		lck_mtx_unlock(&ipa_lock);      /* (stopped while this waited for the lock) */
+		lck_mtx_unlock(&ipa_tx_lock);   /* (stopped while this waited for the lock) */
 		return false;
 	}
 	channel_events(ch, transmit_event, NULL);
 	if (ch->next - ch->done >= ch->slots - 1) {     /* one slot always left free: write==read means empty */
 		ch->dropped++;
-		lck_mtx_unlock(&ipa_lock);
+		lck_mtx_unlock(&ipa_tx_lock);
 		return false;
 	}
 	slot = ch->next % ch->slots;
 	buffer = (uint8_t *)slot_virt(ch, slot);
-	buffer[0] = 0;                                  /* no pad, not a command */
-	buffer[1] = mux;
-	buffer[2] = (uint8_t)(length >> 8);
-	buffer[3] = (uint8_t)length;
-	memcpy(buffer + 4, packet, length);
-	dma_sync((vm_offset_t)buffer, length + 4);
-	tre_fill(ch, ch->next, slot_phys(ch, slot), (uint16_t)(length + 4), TRE_TYPE_XFER | TRE_IEOT | TRE_BEI);
+	frame_len = qmap_tx_frame(buffer, mux, packet, length, qmap_v5);
+	dma_sync((vm_offset_t)buffer, frame_len);
+	tre_fill(ch, ch->next, slot_phys(ch, slot), (uint16_t)frame_len, TRE_TYPE_XFER | TRE_IEOT | TRE_BEI);
 	ch->next++;
 	channel_doorbell(ch);
 	ch->packets++;
 	ch->bytes += length;
-	if (trace) {
-		printf("ipa: %s: slot %u: %zu bytes on mux %u\n", ch->name, slot, length, mux);
+	if (trace_mode >= 2 || (trace_mode == 1 && ch->packets <= 32)) {
+		printf("ipa: %s: slot %u: %zu bytes on mux %u (hdr %02x %02x %02x %02x, ch rp %#x wp %#x, ev rp %#x wp %#x, drop %llu)\n",
+		    ch->name, slot, length, mux, buffer[0], buffer[1], buffer[2], buffer[3],
+		    gsi_rd(CH_CNTXT(ch->id, 4)), gsi_rd(CH_CNTXT(ch->id, 6)),
+		    gsi_rd(EV_CNTXT(ch->ring_id, 4)), gsi_rd(EV_CNTXT(ch->ring_id, 6)), ch->dropped);
 	}
-	lck_mtx_unlock(&ipa_lock);
+	lck_mtx_unlock(&ipa_tx_lock);
 	return true;
 }
 
@@ -762,15 +1015,19 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 	if (!ready) {
 		return 0;
 	}
-	lck_mtx_lock(&ipa_lock);
+	lck_mtx_lock(&ipa_rx_lock);
 	if (!ready) {
-		lck_mtx_unlock(&ipa_lock);      /* (stopped while this waited for the lock) */
+		lck_mtx_unlock(&ipa_rx_lock);   /* (stopped while this waited for the lock) */
 		return 0;
 	}
 	channel_events(&modem_rx, receive_event, &rc);
 	channel_events(&lan_rx, receive_event, &rc);
-	channel_events(&modem_tx, transmit_event, NULL);
-	lck_mtx_unlock(&ipa_lock);
+	lck_mtx_unlock(&ipa_rx_lock);
+	lck_mtx_lock(&ipa_tx_lock);
+	if (ready) {
+		channel_events(&modem_tx, transmit_event, NULL);
+	}
+	lck_mtx_unlock(&ipa_tx_lock);
 	return rc.packets;
 }
 
@@ -800,9 +1057,11 @@ hakios_ipa_data_stop(bool leaving)
 		ready = false;
 		return;
 	}
-	lck_mtx_lock(&ipa_lock);        /* (a poll or a send under way finishes first) */
+	lck_mtx_lock(&ipa_rx_lock);     /* (a poll or a send under way finishes first; order: rx -> tx) */
+	lck_mtx_lock(&ipa_tx_lock);
 	ready = false;
-	lck_mtx_unlock(&ipa_lock);
+	lck_mtx_unlock(&ipa_tx_lock);
+	lck_mtx_unlock(&ipa_rx_lock);
 	printf("ipa: the data path is stopped: nothing more is sent or looked for\n");
 }
 
@@ -817,11 +1076,12 @@ hakios_ipa_status(char *to, size_t size)
 	int length;
 
 	if (locked) {
-		lck_mtx_lock(&ipa_lock);
+		lck_mtx_lock(&ipa_rx_lock);
+		lck_mtx_lock(&ipa_tx_lock);
 	}
-	length = snprintf(to, size, "to the modem %llu packets (%llu bytes, %llu dropped), from it %llu (%llu bytes), %llu to the LAN "
-	    "endpoint; errors %llu/%llu/%llu", modem_tx.packets, modem_tx.bytes, modem_tx.dropped, modem_rx.packets, modem_rx.bytes,
-	    lan_rx.packets, modem_tx.errors, modem_rx.errors, lan_rx.errors);
+	length = snprintf(to, size, "to the modem %llu packets (%llu bytes, %llu dropped), from it %llu (%llu bytes, qmapv5 %llu/%llu drop), "
+	    "%llu to the LAN endpoint; errors %llu/%llu/%llu", modem_tx.packets, modem_tx.bytes, modem_tx.dropped, modem_rx.packets,
+	    modem_rx.bytes, qmap_v5_rx, qmap_v5_drop, lan_rx.packets, modem_tx.errors, modem_rx.errors, lan_rx.errors);
 	if (length >= 0 && (size_t)length < size) {
 		if (locked && ready) {
 			snprintf(to + length, size - (size_t)length, "; channels %u/%u/%u/%u", channel_state(&command),
@@ -831,8 +1091,112 @@ hakios_ipa_status(char *to, size_t size)
 		}
 	}
 	if (locked) {
-		lck_mtx_unlock(&ipa_lock);
+		lck_mtx_unlock(&ipa_tx_lock);
+		lck_mtx_unlock(&ipa_rx_lock);
 	}
+}
+
+static int
+ring_word(char *to, size_t size, uint32_t value, uint64_t base, uint32_t slots)
+{
+	uint32_t low = (uint32_t)base;
+
+	if (value >= low && value < low + slots * ELEMENT_SIZE) {
+		return snprintf(to, size, " %u", (value - low) / ELEMENT_SIZE);
+	}
+	return snprintf(to, size, " %#x", value);
+}
+
+static size_t
+ring_line(char *to, size_t size, struct channel *ch)
+{
+	int n = snprintf(to, size, "%s: next %u done %u events %u; ch", ch->name, ch->next, ch->done, ch->events);
+	size_t at = n > 0 ? (size_t)n : 0;
+
+	for (unsigned w = 4; w < 8 && at < size; w++) {
+		n = ring_word(to + at, size - at, gsi_rd(CH_CNTXT(ch->id, w)), ch->tre_ring.phys, ch->slots);
+		at += n > 0 ? (size_t)n : 0;
+	}
+	if (at < size) {
+		n = snprintf(to + at, size - at, "; ev");
+		at += n > 0 ? (size_t)n : 0;
+	}
+	for (unsigned w = 4; w < 8 && at < size; w++) {
+		n = ring_word(to + at, size - at, gsi_rd(EV_CNTXT(ch->ring_id, w)), ch->event_ring.phys, ch->slots);
+		at += n > 0 ? (size_t)n : 0;
+	}
+	return at < size ? at : size;
+}
+
+void
+hakios_ipa_rings(char *to, size_t size)
+{
+	size_t at;
+
+	lck_mtx_lock(&ipa_rx_lock);
+	lck_mtx_lock(&ipa_tx_lock);
+	if (!ready) {
+		lck_mtx_unlock(&ipa_tx_lock);
+		lck_mtx_unlock(&ipa_rx_lock);
+		snprintf(to, size, "the data path is stopped");
+		return;
+	}
+	at = ring_line(to, size, &modem_rx);
+	if (at + 4 < size) {
+		snprintf(to + at, size - at, " | ");
+		at += 3;
+		at += ring_line(to + at, size - at, &modem_tx);
+	}
+	if (at < size) {
+		snprintf(to + at, size - at, " | GSI status %#x | rx: at most %u of %u at once, full %llu times", gsi_rd(GSI_STATUS),
+		    modem_rx.most, modem_rx.slots - 1, modem_rx.full);
+	}
+	lck_mtx_unlock(&ipa_tx_lock);
+	lck_mtx_unlock(&ipa_rx_lock);
+}
+
+/* GSI 5.x modem execution environment (EE 1) sits 0x12000 past EE 0. Read-only crash diagnostic. */
+#define GSI_EE1_OFF             0x12000u
+#define GSI_EE1_CHANNELS        20u
+
+void
+hakios_ipa_modem_crashed(void)
+{
+	char line[400];
+
+	if (!ipa_v5 || !ready) {
+		return;
+	}
+	hakios_ipa_status(line, sizeof(line));
+	printf("ipa: crash of the modem: %s\n", line);
+	hakios_ipa_rings(line, sizeof(line));
+	printf("ipa: crash of the modem: rings: %s\n", line);
+	lck_mtx_lock(&ipa_rx_lock);
+	lck_mtx_lock(&ipa_tx_lock);
+	if (!ready) {
+		lck_mtx_unlock(&ipa_tx_lock);
+		lck_mtx_unlock(&ipa_rx_lock);
+		return;
+	}
+	printf("ipa: crash of the modem: GSI EE0: status %#x glob %#x gsi %#x err %#x; EE1: status %#x glob %#x gsi %#x err %#x ch_cmd %#x ev_cmd %#x\n",
+	    gsi_rd(GSI_STATUS), gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS), gsi_rd(ERROR_LOG),
+	    gsi_rd(GSI_STATUS + GSI_EE1_OFF), gsi_rd(CNTXT_GLOB_IRQ_STTS + GSI_EE1_OFF), gsi_rd(CNTXT_GSI_IRQ_STTS + GSI_EE1_OFF),
+	    gsi_rd(ERROR_LOG + GSI_EE1_OFF), gsi_rd(CH_CMD + GSI_EE1_OFF), gsi_rd(EV_CH_CMD + GSI_EE1_OFF));
+	for (unsigned c = 0; c < GSI_EE1_CHANNELS; c++) {
+		uint32_t channel = gsi_rd(CH_CNTXT(c, 0) + GSI_EE1_OFF), ring = gsi_rd(EV_CNTXT(c, 0) + GSI_EE1_OFF);
+
+		if (((channel >> 20) & 0xf) != 0) {
+			printf("ipa: crash of the modem: EE1 ch %u: state %u (%#x) ring %#x rd %#x wr %#x\n", c,
+			    (channel >> 20) & 0xf, channel, gsi_rd(CH_CNTXT(c, 1) + GSI_EE1_OFF), gsi_rd(CH_CNTXT(c, 4) + GSI_EE1_OFF),
+			    gsi_rd(CH_CNTXT(c, 6) + GSI_EE1_OFF));
+		}
+		if (((ring >> 20) & 0xf) != 0) {
+			printf("ipa: crash of the modem: EE1 ev %u: state %u (%#x) rd %#x wr %#x\n", c,
+			    (ring >> 20) & 0xf, ring, gsi_rd(EV_CNTXT(c, 4) + GSI_EE1_OFF), gsi_rd(EV_CNTXT(c, 6) + GSI_EE1_OFF));
+		}
+	}
+	lck_mtx_unlock(&ipa_tx_lock);
+	lck_mtx_unlock(&ipa_rx_lock);
 }
 
 /* ---- setting up ---------------------------------------------------------------------------------- */
@@ -847,14 +1211,18 @@ hakios_ipa_data_setup(void)
 		return true;
 	}
 	{
-		uint32_t off = 0;
+		const struct hakios_board *board = hakios_board();
+		bool v5_default = ipa_v5 || (board != NULL && board->ipa.version >= 50);
+		uint32_t off = 0, qmap_ver = v5_default ? 9u : 5u;
 
 		if (PE_parse_boot_argn("modem_ipa_data_off", &off, sizeof(off)) && off != 0) {
 			printf("ipa: no data path (modem_ipa_data_off)\n");
 			return false;
 		}
 		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
-		trace = off != 0;
+		trace_mode = off;
+		PE_parse_boot_argn("modem_wda_qmap", &qmap_ver, sizeof(qmap_ver));
+		ipa_qmap_v5 = (qmap_ver == 9);
 	}
 	if (PAGE_SIZE != RECEIVE_BUFFER) {
 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);

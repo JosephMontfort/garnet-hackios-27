@@ -1170,6 +1170,18 @@ void hakios_metal_cb_gmem_counts(hakios_metal_cb* cb, unsigned* passes, unsigned
     if (tiles) *tiles = cb->cb->counts().tiles;
 }
 
+void hakios_metal_cb_glitch_counts(hakios_metal_cb* cb, unsigned* freshen_hoisted, unsigned* freshen_split,
+    unsigned* pass_splits, unsigned* gmem_depth_drops, unsigned* null_tex_draws, unsigned* vsc_overflow) {
+    syncOne(cb);
+    const auto& c = cb->cb->counts();
+    if (freshen_hoisted) *freshen_hoisted = c.freshenHoisted;
+    if (freshen_split) *freshen_split = c.freshenSplit;
+    if (pass_splits) *pass_splits = c.passSplits;
+    if (gmem_depth_drops) *gmem_depth_drops = c.gmemDepthDrops;
+    if (null_tex_draws) *null_tex_draws = c.nullTexDraws;
+    if (vsc_overflow) *vsc_overflow = cb->cb->queue().binningOk() ? 0u : 1u;
+}
+
 const char* hakios_metal_cb_gmem_refusal(hakios_metal_cb* cb) {
     syncOne(cb); return cb->cb->gmemRefusal().c_str(); }
 

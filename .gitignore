@@ -33,8 +33,8 @@ qemu-kernel.log
 # the package manager's prefix components/tweaks/tools/mk-jb.sh fetches (Procursus, Sileo, ElleKit): somebody else's packages
 /components/tweaks/jb/
 
-# a phone's own files: garnet fw/ (26 MiB, needed for root26-darwin.apfs) is tracked in this private monorepo;
-# fw-modem/ (108 MiB, for system.apfs) remains in the separate hakios-garnet-ios27-image repo.
+# a phone's own files: garnet fw/ (26 MiB, needed for root26-darwin.apfs) is tracked here;
+# fw-modem/ (108 MiB, for system.apfs) is kept out of this repository.
 /firmware/*
 !/firmware/README.md
 !/firmware/garnet/

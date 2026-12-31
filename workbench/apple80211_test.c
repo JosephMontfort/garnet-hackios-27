@@ -710,7 +710,7 @@ join_kinds_not_built(void)
 }
 
 /* iOS 26/27 ASSOCIATE (>=656 B): 32-bit auth_lower at +0x08 must NOT be read as auth_upper=0x1 (enterprise),
- * params at +0x10 must align ssid/key, and EVENT_ASSOC_DONE posts the 0x1cc-byte apple80211_assoc_event. */
+ * params at +0x10 must align ssid/key, and EVENT_ASSOC_DONE posts the 0x21c-byte (540 B) apple80211_assoc_event. */
 static void
 join_ios27(void)
 {
@@ -749,15 +749,22 @@ join_ios27(void)
 	assoc.hdr.params.key_length = 0;
 	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 2, "iOS 27 enterprise refused");
 
-	/* JOIN_DONE posts 0x1cc-byte apple80211_assoc_event and answers ASSOCIATE_RESULT via req_val and req_data */
+	/* JOIN_DONE posts 0x21c-byte (540 B) apple80211_assoc_event (reason=0 on success) and answers ASSOCIATE_RESULT */
 	memcpy(state.bss.bssid, "\x26\x13\xac\xe0\x81\x92", 6);
 	join_by_darwin = true;
 	hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, 0);
-	CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE && fake_last_event_length == 16 + sizeof(ev),
-	    "modern EVENT_ASSOC_DONE 0x1cc payload: %u", fake_last_event_length);
+	CHECK(sizeof(ev) == 0x21c && fake_last_event.event_code == EVENT_ASSOC_DONE && fake_last_event_length == 16 + 0x21c,
+	    "modern EVENT_ASSOC_DONE 0x21c payload: %u", fake_last_event_length);
 	memcpy(&ev, fake_last_event_data + 16, sizeof(ev));
-	CHECK(ev.result == 1 && ev.has_result == 1 && memcmp(ev.attempts[0], state.bss.bssid, 6) == 0,
-	    "event result=%u has_result=%u", ev.result, ev.has_result);
+	CHECK(ev.reason == 0 && ev.result == 1 && ev.has_result == 1 && memcmp(ev.attempts[0], state.bss.bssid, 6) == 0,
+	    "event reason=%u result=%u has_result=%u", ev.reason, ev.result, ev.has_result);
+	/* Failure (EAUTH) sets both reason=21 and result=21 */
+	hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, EAUTH);
+	memcpy(&ev, fake_last_event_data + 16, sizeof(ev));
+	CHECK(ev.reason == 21 && ev.result == 21 && ev.has_result == 1,
+	    "failure event reason=%u result=%u has_result=%u", ev.reason, ev.result, ev.has_result);
+	/* Restore success result before ASSOCIATE_RESULT check */
+	hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, 0);
 	{
 		uint32_t res = 0;
 

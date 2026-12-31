@@ -31,6 +31,7 @@ extern void pt_host_sys_snap(struct pt_sys_snap *out);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern void hakios_thermal_temps(int32_t *hot_c10, int32_t *cpu_c10, int32_t *gpu_c10, int32_t *ddr_c10) __attribute__((weak_import));
 extern uint32_t hakios_adreno_last_mhz(void) __attribute__((weak_import));
+extern uint32_t hakios_backlight_power_state(void) __attribute__((weak_import));
 
 /*
  * 20261224: frames stop for ~280 ms while both CPU clusters are under 60% busy. Are timers, or wake-ups, late? One
@@ -67,10 +68,14 @@ lat_sleeper(void *arg __unused, wait_result_t result __unused)
 {
 	for (;;) {
 		uint64_t deadline, now;
+		const bool scr_off = (hakios_backlight_power_state != NULL && hakios_backlight_power_state() == 0);
 
-		clock_interval_to_deadline(10, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(scr_off ? 250 : 10, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline(&lat_timer_worst, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
+		if (scr_off) {
+			continue;
+		}
 		now = mach_absolute_time();
 		if (now > deadline) {
 			lat_note(&lat_timer_worst, now - deadline);

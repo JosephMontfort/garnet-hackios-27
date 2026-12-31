@@ -166,10 +166,12 @@ net_output(ifnet_t ifp, mbuf_t packet)
 }
 
 /* A frame has arrived on unit `unit`. */
+/* A frame has arrived on unit `unit` in two contiguous pieces (e.g. 14 B Ethernet header + IP packet), avoiding a stack copy. */
 void
-hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
+hakios_net_input_unit_parts(unsigned unit, const uint8_t *hdr, size_t hdr_len, const uint8_t *body, size_t body_len)
 {
 	struct net_if *n = net_if_unit(unit);
+	size_t length = hdr_len + body_len;
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
 	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
@@ -178,12 +180,12 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 	if (n == NULL) {
 		return;
 	}
-	trace_frame("in ", frame, length, length);
 	if (length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX || mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
 		n->count.dropped_in++;
 		return;
 	}
-	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
+	if ((hdr_len != 0 && mbuf_copyback(packet, 0, hdr_len, hdr, MBUF_DONTWAIT) != 0) ||
+	    (body_len != 0 && mbuf_copyback(packet, hdr_len, body_len, body, MBUF_DONTWAIT) != 0)) {
 		mbuf_freem(packet);
 		n->count.dropped_in++;
 		return;
@@ -198,6 +200,15 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 	n->count.received++;
 	n->count.received_bytes += length;
 	ifnet_input(n->ifp, packet, &stats);
+}
+
+void
+hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
+{
+	if (net_trace || net_names) {
+		trace_frame("in ", frame, length, length);
+	}
+	hakios_net_input_unit_parts(unit, frame, length, NULL, 0);
 }
 
 void
@@ -313,10 +324,12 @@ net_thread(void *parameter, __unused wait_result_t result)
 {
 	struct net_if *n = parameter;
 	uint64_t said = 0, total;
-	unsigned quiet = 0;
+	unsigned quiet = 0, burst_spins = 0;
 
 	for (unsigned tick = 1;; tick++) {
-		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
+		unsigned got = n->link->poll != NULL ? n->link->poll() : 0;
+
+		quiet = got != 0 ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {
@@ -326,11 +339,16 @@ net_thread(void *parameter, __unused wait_result_t result)
 			    n->count.dropped_out, n->count.dropped_in);
 		}
 		/*
-		 * While frames come, ask again soon: a TCP sender waits for the acknowledgements this brings in,
-		 * and 2 ms between askings held a stream from the machine to a few MB a second. Quiet: every
-		 * 2 ms, then (after 100 empty askings) every 10.
+		 * While frames come, ask again soon: a TCP sender waits for the acknowledgements this brings in.
+		 * Heavy burst (>=64 packets): re-poll immediately up to 4 times; >=16: 50 us; active: 200 us;
+		 * quiet: 2 ms, then 10 ms after 100 empty polls.
 		 */
-		delay_for_interval(quiet == 0 ? 200 : quiet < 100 ? 2000 : 10000, NSEC_PER_USEC);
+		if (got >= 64 && burst_spins < 4) {
+			burst_spins++;
+			continue;
+		}
+		burst_spins = 0;
+		delay_for_interval(got >= 16 ? 50 : quiet == 0 ? 200 : quiet < 100 ? 2000 : 10000, NSEC_PER_USEC);
 	}
 }
 
@@ -393,7 +411,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 	}
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_baudrate(ifp, link->wireless ? 100 * 1000 * 1000 : 1000 * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);

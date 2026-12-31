@@ -93,7 +93,7 @@ typedef struct {
 } mach_timebase_info_data_t;
 
 #define CF_MAGIC                0x43464f42      /* (a block, or anything else not made here, has none: never counted) */
-enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
+enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_NULL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
 
 struct cf {
 	uint32_t        magic;
@@ -125,9 +125,11 @@ static void derived_finalize(struct cf *o);
 #define CF_CONSTANT(t, ...)     { .magic = CF_MAGIC, .type = (t), .refs = -1, __VA_ARGS__ }
 #define CFSTR(s)                ({ static struct cf cfstr_ = CF_CONSTANT(T_STRING, .string = (s)); (CFStringRef)&cfstr_; })
 
-static struct cf true_object = CF_CONSTANT(T_BOOLEAN, .number = 1), false_object = CF_CONSTANT(T_BOOLEAN, .number = 0);
+static struct cf true_object = CF_CONSTANT(T_BOOLEAN, .number = 1), false_object = CF_CONSTANT(T_BOOLEAN, .number = 0),
+    null_object = CF_CONSTANT(T_NULL, .number = 0);
 #define kCFBooleanTrue          ((CFBooleanRef)&true_object)
 #define kCFBooleanFalse         ((CFBooleanRef)&false_object)
+#define kCFNull                 ((CFTypeRef)&null_object)
 static const int kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeSetCallBacks;
 static struct cf cv_keys[6] = {
 	CF_CONSTANT(T_STRING, .string = "ColorPrimaries"), CF_CONSTANT(T_STRING, .string = "YCbCrMatrix"),
@@ -221,6 +223,7 @@ static CFTypeID CFBooleanGetTypeID(void) { return T_BOOLEAN; }
 static CFTypeID CFDictionaryGetTypeID(void) { return T_DICTIONARY; }
 static CFTypeID CFArrayGetTypeID(void) { return T_ARRAY; }
 static CFTypeID CVPixelBufferPoolGetTypeID(void) { return T_POOL; }
+static CFTypeID CFNullGetTypeID(void) { return T_NULL; }
 static CFTypeID CFGetTypeID(CFTypeRef p) { return counted_object(p) ? ((const struct cf *)p)->type : 0; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 
@@ -1094,6 +1097,79 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+/* Clearing PixelBufferHandler with kCFNull (as recording teardown does) must clear out->handler without crashing. */
+static void
+scenario_handler_cleared_with_cfnull(void)
+{
+	CFDictionaryRef clear;
+	struct stream *s;
+
+	device_start();
+	preview_configure(stream_back);
+	CHECK(stream_start(stream_back) == 0, "stream starts");
+	want_pictures = 1;
+	CHECK(wait_for(enough_pictures, 1000), "a preview frame arrived");
+	clear = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PixelBufferHandler") },
+	    (const void *[]){ kCFNull }, 1, NULL, NULL);
+	set_one(stream_back, "VideoOutputHandlers", "PrimaryScaler", clear);
+	CFRelease(clear);
+	s = stream_of(stream_back);
+	CHECK(s->out[0].handler == NULL, "kCFNull cleared PrimaryScaler handler");
+	usleep(40000);
+	CHECK(stream_stop(stream_back) == 0, "stream stops cleanly");
+	device_end();
+	CHECK(live == 0, "%ld CoreFoundation objects left", live);
+}
+
+/* ExposureBias Q8.8 linear multiplier round-trip (256=0 EV) and ZoomFactor readback preservation. */
+static void
+scenario_exposure_and_zoom_roundtrip(void)
+{
+	struct stream *s;
+	CFNumberRef num, out = NULL;
+	int64_t iv = 0;
+	double dv = 0;
+
+	device_make();
+	s = stream_of(stream_back);
+
+	/* Default back ZoomFactor readback must match base_zoom (2.0), not cropped sensor zoom (1.0). */
+	CHECK(stream_copy_property(stream_back, CFSTR("ZoomFactor"), NULL, &out) == 0, "default ZoomFactor read");
+	CFNumberGetValue(out, kCFNumberDoubleType, &dv);
+	CFRelease(out);
+	CHECK(fabs(dv - s->camera->base_zoom) < 1e-6, "default ZoomFactor %.2f should equal base_zoom %.2f", dv, s->camera->base_zoom);
+
+	/* Setting ZoomFactor 4.0 must read back 4.0 while sensor crop zoom is 4.0 / base_zoom. */
+	dv = 4.0;
+	num = CFNumberCreate(NULL, kCFNumberDoubleType, &dv);
+	CHECK(stream_set_property(stream_back, CFSTR("ZoomFactor"), num) == 0, "set ZoomFactor 4.0");
+	CFRelease(num);
+	CHECK(stream_copy_property(stream_back, CFSTR("ZoomFactor"), NULL, &out) == 0, "read ZoomFactor 4.0");
+	CFNumberGetValue(out, kCFNumberDoubleType, &dv);
+	CFRelease(out);
+	CHECK(fabs(dv - 4.0) < 1e-6 && fabs(s->zoom - (4.0 / s->camera->base_zoom)) < 1e-6,
+	    "ZoomFactor readback %.2f and sensor zoom %.2f", dv, s->zoom);
+
+	/* ExposureBias Q8.8: 256 -> 0.0 EV, 512 -> +1.0 EV, 128 -> -1.0 EV */
+	static const struct { int64_t raw; float ev; } cases[] = {
+		{ 256, 0.0f }, { 512, 1.0f }, { 128, -1.0f },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int64_t r = cases[i].raw;
+		num = CFNumberCreate(NULL, kCFNumberSInt64Type, &r);
+		CHECK(stream_set_property(stream_back, CFSTR("ExposureBias"), num) == 0, "set ExposureBias %lld", (long long)r);
+		CFRelease(num);
+		CHECK(fabsf(s->ev_bias - cases[i].ev) < 1e-4f, "raw %lld -> %.2f EV (expected %.2f)", (long long)r, s->ev_bias, cases[i].ev);
+		CHECK(stream_copy_property(stream_back, CFSTR("ExposureBias"), NULL, &out) == 0, "read ExposureBias %lld", (long long)r);
+		CFNumberGetValue(out, kCFNumberSInt64Type, &iv);
+		CFRelease(out);
+		CHECK(iv == cases[i].raw, "ExposureBias round-trip %lld (expected %lld)", (long long)iv, (long long)cases[i].raw);
+	}
+
+	device_end();
+	CHECK(live == 0, "%ld CoreFoundation objects left", live);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1102,6 +1178,8 @@ static const struct {
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
+	{ "handler_cleared_with_cfnull", scenario_handler_cleared_with_cfnull },
+	{ "exposure_and_zoom_roundtrip", scenario_exposure_and_zoom_roundtrip },
 };
 
 int

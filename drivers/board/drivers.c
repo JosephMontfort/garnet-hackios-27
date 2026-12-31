@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_fairplay_init(void);         /* bsd/dev/board/hakios_fairplay.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -173,4 +174,7 @@ hakios_drivers_init(void)
 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
 	}
 #endif
+	if (CONFIG_HAKIOS_FAIRPLAY_PAGER) {
+		hakios_fairplay_init();    /* /dev/hakios_fp: FairPlay text_crypter pager (opt-out: fp_pager=0) */
+	}
 }

@@ -42,6 +42,7 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) 
 static bool register_written[2][128];
 static int first_written[2] = { -1, -1 };       /* the register each one was written first */
 static unsigned soft_resets[2], writes_into[2];
+static uint16_t high_regs[2][256];
 static unsigned uncalibrated;                   /* the profile's own value written where the calibration goes */
 static int loudest[2] = { -1, -1 }, last_volume[2] = { -1, -1 };       /* the attenuation written, eighths of a dB */
 static int biggest_step;                        /* ... and the largest change from one write to the next */
@@ -74,6 +75,11 @@ amplifier_written(uint8_t index, uint8_t value)
 	}
 	if (which == 0 && (int)reg == deaf_register) {
 		return;
+	}
+	if (index & 1) {
+		high_regs[which][device.last_reg] = (uint16_t)(((uint16_t)high_regs[which][device.last_reg] & 0xff00u) | value);
+	} else {
+		high_regs[which][device.last_reg] = (uint16_t)(((uint16_t)value << 8) | (high_regs[which][device.last_reg] & 0x00ffu));
 	}
 	device.bank[index] = value;
 	if (reg == 0x05 && (index & 1)) {
@@ -1222,6 +1228,170 @@ static void eight_bit_numbers(void) { not_a_list(0x20, 1); }
 static void eight_bit_values(void) { not_a_list(0x24, 1); }
 static void a_register_fewer(void) { not_a_list(0x3c, 7); }      /* (its length still that of 8) */
 
+static void
+fs1945_probe_and_autodetect(void)
+{
+	phone("phone-video");
+	device.written = amplifier_written;
+	memset(high_regs, 0, sizeof(high_regs));
+	device.reg[0x00 * 2] = 0x00; device.reg[0x00 * 2 + 1] = 0x02;           /* PLL locked */
+	device.reg[0x03 * 2] = 0x29; device.reg[0x03 * 2 + 1] = 0x45;           /* FS1945 DEVID 0x2945 */
+	device.reg[0x0e * 2] = 0x00; device.reg[0x0e * 2 + 1] = 0x03;           /* anastat ready */
+	device.reg[0x17 * 2] = 0x90; device.reg[0x17 * 2 + 1] = 0x0b;           /* power-on default 0x900b */
+	device.reg_b[0x00 * 2] = 0x00; device.reg_b[0x00 * 2 + 1] = 0x02;
+	device.reg_b[0x03 * 2] = 0x29; device.reg_b[0x03 * 2 + 1] = 0x45;
+	device.reg_b[0x0e * 2] = 0x00; device.reg_b[0x0e * 2 + 1] = 0x03;
+	device.reg_b[0x17 * 2] = 0x90; device.reg_b[0x17 * 2 + 1] = 0x0b;
+	look("speaker_probe=2");
+	CHECK(logged("detected FourSemi FS19xx/FS1945") && logged("DEVID 0x2945"), "probe: %s", log_text);
+	CHECK(writes_into[0] == 0 && writes_into[1] == 0, "probe wrote registers: %u %u", writes_into[0], writes_into[1]);
+	hakios_speaker_set_format(96000, 12288000);
+	hakios_speaker_set_fsm(NULL, 0);
+	CHECK(hakios_speaker_prepare(NULL, 0), "fs1945 prepare: %s", log_text);
+	CHECK(amp_family == AMP_FS19XX && logged("WARNING: vendor fs19xx.fsm preset/calibration is missing"),
+	    "fs1945 warning: %s", log_text);
+	CHECK(reads(device.reg, 0x17) == 0xb80b && reads(device.reg_b, 0x17) == 0xb80b,
+	    "96 kHz I2SCTRL must be 0xb80b, got %04x %04x", reads(device.reg, 0x17), reads(device.reg_b, 0x17));
+	CHECK(hakios_speaker_start(), "fs1945 start: %s", log_text);
+	CHECK(logged("17=b80b") && logged("fsm=no"), "start readback: %s", log_text);
+	CHECK(device.reg[0x30 * 2] == 0x02 && device.reg[0x30 * 2 + 1] == 0x10, "dac unmuted");
+	CHECK(hakios_speaker_volume(0, 1), "fs1945 volume: %s", log_text);
+	CHECK(device.reg[0x16 * 2] == 0xdf && device.reg[0x16 * 2 + 1] == 0xc0, "vol capped 0xdfc0: %02x%02x",
+	    device.reg[0x16 * 2], device.reg[0x16 * 2 + 1]);
+	CHECK(high_regs[0][0xa1] == 0x0260 && high_regs[0][0xa2] == 0x02a0 && high_regs[0][0xa3] == 0x0018,
+	    "12.288 MHz PLL regs: %04x %04x %04x", high_regs[0][0xa1], high_regs[0][0xa2], high_regs[0][0xa3]);
+	(void)hakios_speaker_monitor(true);
+	CHECK(logged("17=b80b") && logged("4c="), "monitor readback: %s", log_text);
+	hakios_speaker_stop();
+	CHECK(device.reg[0x30 * 2] == 0x03 && device.reg[0x30 * 2 + 1] == 0x10 &&
+	    device.reg[0x10 * 2] == 0x00 && device.reg[0x10 * 2 + 1] == 0x01 &&
+	    device.reg[0x11 * 2] == 0x00 && device.reg[0x11 * 2 + 1] == 0x00, "fs1945 shutdown");
+	/* Verify 48 kHz / 3.072 MHz format selects srate=0x9 (0x980b) and 3.072 MHz PLL entry. */
+	memset(high_regs, 0, sizeof(high_regs));
+	hakios_speaker_set_format(48000, 3072000);
+	CHECK(hakios_speaker_prepare(NULL, 0), "fs1945 48k prepare: %s", log_text);
+	CHECK(reads(device.reg, 0x17) == 0x980b, "48 kHz I2SCTRL must be 0x980b, got %04x", reads(device.reg, 0x17));
+	CHECK(high_regs[0][0xa1] == 0x0260 && high_regs[0][0xa2] == 0x0540 && high_regs[0][0xa3] == 0x000c,
+	    "3.072 MHz PLL regs: %04x %04x %04x", high_regs[0][0xa1], high_regs[0][0xa2], high_regs[0][0xa3]);
+	hakios_speaker_set_format(0, 0);
+}
+
+static uint8_t *
+load_repo_fsm(size_t *out_len)
+{
+	static const char *const paths[] = {
+		"firmware/garnet/fw/fs19xx.fsm",
+		"../firmware/garnet/fw/fs19xx.fsm",
+	};
+	for (unsigned i = 0; i < 2; i++) {
+		FILE *f = fopen(paths[i], "rb");
+		long n;
+		uint8_t *buf;
+
+		if (f == NULL) {
+			continue;
+		}
+		if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+			fclose(f);
+			continue;
+		}
+		buf = malloc((size_t)n);
+		if (buf != NULL && fread(buf, 1, (size_t)n, f) == (size_t)n) {
+			fclose(f);
+			*out_len = (size_t)n;
+			return buf;
+		}
+		free(buf);
+		fclose(f);
+	}
+	return NULL;
+}
+
+static void
+fs1945_applies_garnet_fsm(void)
+{
+	size_t fsm_len = 0;
+	uint8_t *fsm = load_repo_fsm(&fsm_len);
+	uint8_t *bad_fsm;
+
+	CHECK(fsm != NULL && fsm_len == 2564, "load firmware/garnet/fw/fs19xx.fsm (%zu)", fsm_len);
+	if (fsm == NULL) {
+		return;
+	}
+	phone("phone-video");
+	device.written = amplifier_written;
+	memset(high_regs, 0, sizeof(high_regs));
+	/* phone-video has address[0]=0x35 (slot 0), address[1]=0x34 (slot 1). */
+	device.reg[0x00 * 2] = 0x00; device.reg[0x00 * 2 + 1] = 0x42;
+	device.reg[0x03 * 2] = 0x29; device.reg[0x03 * 2 + 1] = 0x00;           /* Matthew's DEVID 0x2900 */
+	device.reg[0x0e * 2] = 0x00; device.reg[0x0e * 2 + 1] = 0x03;
+	device.reg[0x17 * 2] = 0x90; device.reg[0x17 * 2 + 1] = 0x0b;
+	device.reg_b[0x00 * 2] = 0x00; device.reg_b[0x00 * 2 + 1] = 0x42;
+	device.reg_b[0x03 * 2] = 0x29; device.reg_b[0x03 * 2 + 1] = 0x00;
+	device.reg_b[0x0e * 2] = 0x00; device.reg_b[0x0e * 2 + 1] = 0x03;
+	device.reg_b[0x17 * 2] = 0x90; device.reg_b[0x17 * 2 + 1] = 0x0b;
+
+	CHECK(hakios_speaker_is_fs19xx(), "fs1945 must be detected before prepare");
+	hakios_speaker_set_format(96000, 6144000);
+	hakios_speaker_set_fsm(fsm, fsm_len);
+	CHECK(hakios_speaker_prepare(NULL, 0), "fsm prepare: %s", log_text);
+	hakios_speaker_set_fsm(NULL, 0);
+	CHECK(logged("fs19xx.fsm applied on 2/2") && logged("common=29, scene0=26") && logged("common=29, scene0=28"),
+	    "fsm counts: %s", log_text);
+	CHECK(reads(device.reg, 0x14) == 0x01ca && reads(device.reg_b, 0x14) == 0x01ca,
+	    "tcoef<<1 must be 0x01ca: %04x %04x", reads(device.reg, 0x14), reads(device.reg_b, 0x14));
+	/* 0x35 (slot 0, device.reg): 0x1a=0x0011, 0x1c=0x4446; 0x34 (slot 1, device.reg_b): 0x1a=0x0000, 0x1c=0x4042 */
+	CHECK(reads(device.reg, 0x1a) == 0x0011 && reads(device.reg, 0x1c) == 0x4446,
+	    "0x35 routing: 1a=%04x 1c=%04x", reads(device.reg, 0x1a), reads(device.reg, 0x1c));
+	CHECK(reads(device.reg_b, 0x1a) == 0x0000 && reads(device.reg_b, 0x1c) == 0x4042,
+	    "0x34 routing: 1a=%04x 1c=%04x", reads(device.reg_b, 0x1a), reads(device.reg_b, 0x1c));
+	CHECK(reads(device.reg, 0x17) == 0xb80b && reads(device.reg_b, 0x17) == 0xb80b,
+	    "0x17 must be 0xb80b: %04x %04x", reads(device.reg, 0x17), reads(device.reg_b, 0x17));
+	CHECK(reads(device.reg, 0x20) == 0x64c2 && reads(device.reg_b, 0x20) == 0x64c2,
+	    "0x20 scene0: %04x %04x", reads(device.reg, 0x20), reads(device.reg_b, 0x20));
+	CHECK(reads(device.reg, 0x3d) == 0x8001 && reads(device.reg_b, 0x3d) == 0x8001,
+	    "0x3d scene0: %04x %04x", reads(device.reg, 0x3d), reads(device.reg_b, 0x3d));
+	CHECK(hakios_speaker_start(), "fsm start: %s", log_text);
+	CHECK(high_regs[0][0xa1] == 0x0260 && high_regs[0][0xa2] == 0x0540 && high_regs[0][0xa3] == 0x0018,
+	    "6.144 MHz PLL[9] regs: %04x %04x %04x", high_regs[0][0xa1], high_regs[0][0xa2], high_regs[0][0xa3]);
+	CHECK(high_regs[1][0xa1] == 0x0260 && high_regs[1][0xa2] == 0x0540 && high_regs[1][0xa3] == 0x0018,
+	    "6.144 MHz PLL[9] regs (amp 1): %04x %04x %04x", high_regs[1][0xa1], high_regs[1][0xa2], high_regs[1][0xa3]);
+	CHECK(hakios_speaker_volume(0, 0), "fsm volume");
+	CHECK(logged("fs19xx.fsm active, capped at 0xdf"), "honest fsm vol log: %s", log_text);
+	(void)hakios_speaker_monitor(true);
+	CHECK(logged("1a=0011 1c=4446") && logged("1a=0000 1c=4042"), "monitor routing log: %s", log_text);
+	CHECK(logged("fsm=yes") && logged("14=01ca") && logged("17=b80b"), "fsm start log: %s", log_text);
+	CHECK((reads(device.reg, 0x4c) & 0x0008u) != 0 && (reads(device.reg_b, 0x4c) & 0x0008u) != 0,
+	    "tsctrl bit3 must be set: %04x %04x", reads(device.reg, 0x4c), reads(device.reg_b, 0x4c));
+
+	/* Bad CRC must be rejected safely without aborting base init. */
+	bad_fsm = malloc(fsm_len);
+	CHECK(bad_fsm != NULL, "alloc bad_fsm");
+	if (bad_fsm != NULL) {
+		memcpy(bad_fsm, fsm, fsm_len);
+		bad_fsm[fsm_len - 1] ^= 0xff;
+		hakios_speaker_set_fsm(bad_fsm, fsm_len);
+		CHECK(hakios_speaker_prepare(NULL, 0), "bad crc falls back to base init: %s", log_text);
+		hakios_speaker_set_fsm(NULL, 0);
+		CHECK(logged("CRC mismatch") && logged("fs19xx.fsm applied on 0/2"),
+		    "bad crc must be rejected: %s", log_text);
+		free(bad_fsm);
+	}
+	hakios_speaker_set_format(0, 0);
+	free(fsm);
+}
+
+static void
+fs1945_does_not_shadow_aw88261(void)
+{
+	phone_with_file("phone-video");
+	device.reg[0x03 * 2] = 0x29; device.reg[0x03 * 2 + 1] = 0x45;           /* even if 0x03 happens to match */
+	device.reg_b[0x03 * 2] = 0x29; device.reg_b[0x03 * 2 + 1] = 0x45;
+	CHECK(!hakios_speaker_is_fs19xx(), "aw88261 must not report fs19xx");
+	CHECK(hakios_speaker_prepare(acf, acf_size), "aw88261 prepare: %s", log_text);
+	CHECK(amp_family == AMP_AW88261 && !logged("detected FS19xx"), "aw88261 must take priority: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1247,6 +1417,9 @@ main(int argc, char **argv)
 		{ "monitor_without_an_answer", monitor_without_an_answer },
 		{ "acf_edges", acf_edges }, { "eight_bit_numbers", eight_bit_numbers }, { "eight_bit_values", eight_bit_values },
 		{ "a_register_fewer", a_register_fewer },
+		{ "fs1945_probe_and_autodetect", fs1945_probe_and_autodetect },
+		{ "fs1945_applies_garnet_fsm", fs1945_applies_garnet_fsm },
+		{ "fs1945_does_not_shadow_aw88261", fs1945_does_not_shadow_aw88261 },
 	};
 
 	if (argc < 2) {

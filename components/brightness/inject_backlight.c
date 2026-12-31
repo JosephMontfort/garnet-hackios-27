@@ -33,10 +33,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -108,9 +110,12 @@ power_for(long long mode)
 		CFStringGetCString(text, name, sizeof(name), kCFStringEncodingUTF8);
 		power = strstr(name, "Off") != NULL ? 0 : strstr(name, "Dim") != NULL ? 2 : 1;
 	}
-	if (trace) {
+	static uint32_t power_logged;
+
+	if (trace || power_logged < 24) {
 		char line[128];
 
+		power_logged++;
 		snprintf(line, sizeof(line), "hakios: SpringBoard: display mode %lld (%s): panel %s\n", mode, name[0] ? name : "?",
 		    power == 0 ? "dark" : power == 2 ? "dimmed" : power == 1 ? "lit" : "left alone");
 		say(line);
@@ -120,6 +125,10 @@ power_for(long long mode)
 
 static bool mode_is_32;                 /* the methods take the mode as a 32-bit integer (their type says i or I) */
 static volatile long transitions;       /* how many have begun: a ramp's end acts only if no other began since */
+static volatile long last_display_mode = -1;
+static volatile int last_display_power = 1;
+static volatile long completed_count;
+static uint32_t complete_logged;
 
 /*
  * The transition whose completion has not been told yet: at most one, the newest; touched on the main queue only.
@@ -135,6 +144,15 @@ static long begun;                      /* the newest transition the main queue 
 static void
 complete(id interface, long long mode)
 {
+	long done = __atomic_add_fetch(&completed_count, 1, __ATOMIC_SEQ_CST);
+
+	if (trace || complete_logged < 24) {
+		char line[128];
+
+		complete_logged++;
+		snprintf(line, sizeof(line), "hakios: SpringBoard: display mode %lld completed (#%ld)\n", mode, done);
+		say(line);
+	}
 	((complete_fn)objc_msgSend)(interface, complete_sel, mode, nil);
 	CFRelease((CFTypeRef)interface);
 }
@@ -163,6 +181,10 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
 		mode = (int)mode;               /* (the upper half of the register is not the method's to read) */
 	}
 	power = power_for(mode);
+	__atomic_store_n(&last_display_mode, (long)mode, __ATOMIC_SEQ_CST);
+	if (power >= 0) {
+		__atomic_store_n(&last_display_power, power, __ATOMIC_SEQ_CST);
+	}
 	mine = __atomic_add_fetch(&transitions, 1, __ATOMIC_SEQ_CST);
 	if (power > 0) {
 		set_power(power);               /* lit or dimmed from the start of the ramp */
@@ -209,9 +231,10 @@ mode_name_init(void)
 		"NSStringFromBLSBacklightDisplayMode", "NSStringFromBLSDisplayMode", "NSStringFromBLSHDisplayMode",
 		"BLSBacklightDisplayModeDescription",
 	};
-	char arguments[1024], line[160];
-	size_t size = sizeof(arguments);
+	char arguments[3072], line[160];
+	size_t size = sizeof(arguments) - 1;
 
+	memset(arguments, 0, sizeof(arguments));
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
@@ -226,6 +249,182 @@ mode_name_init(void)
 	if (mode_name == NULL) {
 		say("hakios: SpringBoard: no function that names a display mode: the panel does not follow them\n");
 	}
+}
+
+static id
+shared_of(const char *cls_name, const char *sel1, const char *sel2)
+{
+	Class c = objc_getClass(cls_name);
+	SEL s;
+
+	if (c == NULL) {
+		return nil;
+	}
+	if (sel1 != NULL && (s = sel_registerName(sel1)) != NULL && class_getClassMethod(c, s) != NULL) {
+		id obj = ((id (*)(Class, SEL))objc_msgSend)(c, s);
+		if (obj != nil) {
+			return obj;
+		}
+	}
+	if (sel2 != NULL && (s = sel_registerName(sel2)) != NULL && class_getClassMethod(c, s) != NULL) {
+		return ((id (*)(Class, SEL))objc_msgSend)(c, s);
+	}
+	return nil;
+}
+
+static long long
+call_ll(id obj, const char *sel_name, long long fallback)
+{
+	SEL s = sel_registerName(sel_name);
+	Method m;
+	char t[16] = "";
+
+	if (obj == nil) {
+		return fallback;
+	}
+	m = class_getInstanceMethod(object_getClass(obj), s);
+	if (m == NULL || !types_of(m, t, sizeof(t)) || t[1] != '@' || t[2] != ':') {
+		return fallback;
+	}
+	if (t[0] == 'B' || t[0] == 'c') {
+		return ((bool (*)(id, SEL))objc_msgSend)(obj, s) ? 1 : 0;
+	}
+	if (is_integer(t[0])) {
+		return ((long long (*)(id, SEL))objc_msgSend)(obj, s);
+	}
+	return fallback;
+}
+
+static void
+log_wake_methods(const char *cls_name)
+{
+	Class c = objc_getClass(cls_name);
+	unsigned int count = 0;
+	Method *list;
+	char line[256];
+	int pos;
+
+	if (c == NULL) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: wake-diag: class %s missing\n", cls_name);
+		say(line);
+		return;
+	}
+	list = class_copyMethodList(c, &count);
+	pos = snprintf(line, sizeof(line), "hakios: SpringBoard: wake-diag: %s:", cls_name);
+	for (unsigned int i = 0; i < count && pos < (int)sizeof(line) - 2; i++) {
+		const char *n = sel_getName(method_getName(list[i]));
+
+		if (n != NULL && (strstr(n, "turnOn") != NULL || strstr(n, "BacklightState") != NULL ||
+		    strstr(n, "Wake") != NULL || strstr(n, "wake") != NULL || strstr(n, "Unblank") != NULL ||
+		    strstr(n, "Active") != NULL || strstr(n, "ScreenOn") != NULL)) {
+			int rem = (int)sizeof(line) - pos - 2;
+			int w = snprintf(line + pos, (size_t)rem + 1, " %s", n);
+			if (w <= 0) {
+				break;
+			}
+			pos += w < rem ? w : rem;
+		}
+	}
+	if (list != NULL) {
+		free(list);
+	}
+	snprintf(line + pos, sizeof(line) - (size_t)pos, "\n");
+	say(line);
+}
+
+static void
+try_wake_fallback(void)
+{
+	static uint32_t diag_logged;
+	id bl = shared_of("SBBacklightController", "sharedInstanceIfExists", "sharedInstance");
+	SEL turn_on = sel_registerName("turnOnScreenFullyWithBacklightSource:");
+	SEL set_state = sel_registerName("setBacklightState:source:animated:completion:");
+	Method m;
+	char t[32] = "";
+
+	if (bl != nil && (m = class_getInstanceMethod(object_getClass(bl), turn_on)) != NULL &&
+	    types_of(m, t, sizeof(t)) && strncmp(t, "v@:", 3) == 0 && is_integer(t[3]) && t[4] == '\0') {
+		char line[160];
+
+		snprintf(line, sizeof(line),
+		    "hakios: SpringBoard: wake-fallback: calling -[SBBacklightController turnOnScreenFullyWithBacklightSource:1] (%s)\n", t);
+		say(line);
+		((void (*)(id, SEL, long))objc_msgSend)(bl, turn_on, 1);
+		return;
+	}
+	if (bl != nil && (m = class_getInstanceMethod(object_getClass(bl), set_state)) != NULL &&
+	    types_of(m, t, sizeof(t)) && strncmp(t, "v@:", 3) == 0 && is_integer(t[3]) && is_integer(t[4]) &&
+	    (t[5] == 'B' || t[5] == 'c') && (t[6] == '@' || t[6] == '?')) {
+		char line[160];
+
+		snprintf(line, sizeof(line),
+		    "hakios: SpringBoard: wake-fallback: calling -[SBBacklightController setBacklightState:1 source:1 animated:YES completion:nil] (%s)\n", t);
+		say(line);
+		((void (*)(id, SEL, long, long, BOOL, id))objc_msgSend)(bl, set_state, 1, 1, YES, nil);
+		return;
+	}
+	if (diag_logged < 2) {
+		diag_logged++;
+		log_wake_methods("SBBacklightController");
+		log_wake_methods("BLSBacklight");
+		log_wake_methods("SBLockHardwareButton");
+	}
+}
+
+/*
+ * (2026-12-27) On iOS 27.3.1 with fresh /private/var (and without bt=2/camera=4/speaker_probe=2),
+ * all 7 boots from pre-16 through pre-19 entered display mode 0 (Off) / touch mode 0x1ff and then
+ * ignored every subsequent HID_USAGE_POWER press even though backboardd dispatched all of them.
+ * When backboardd posts com.hakios.button.lock.wake on a physical lock press while the screen is off,
+ * log the SpringBoard backlight state immediately and, if no display mode transition started within
+ * 450 ms, wake the display through SBBacklightController.
+ */
+static void
+wake_fallback_init(void)
+{
+	static int token = -1;
+	static uint32_t wake_logged;
+
+	notify_register_dispatch("com.hakios.button.lock.wake", &token, dispatch_get_main_queue(), ^(__unused int tok) {
+		long seen = __atomic_load_n(&transitions, __ATOMIC_SEQ_CST);
+		long mode = __atomic_load_n(&last_display_mode, __ATOMIC_SEQ_CST);
+		int pwr = __atomic_load_n(&last_display_power, __ATOMIC_SEQ_CST);
+		id bl = shared_of("SBBacklightController", "sharedInstanceIfExists", "sharedInstance");
+		id ls = shared_of("SBLockScreenManager", "sharedInstanceIfExists", "sharedInstance");
+		id bls = shared_of("BLSBacklight", "sharedBacklight", NULL);
+
+		if (wake_logged < 16) {
+			char line[256];
+
+			wake_logged++;
+			snprintf(line, sizeof(line),
+			    "hakios: SpringBoard: lock-wake notify: mode=%ld pwr=%d tr=%ld done=%ld pending=%ld "
+			    "screenIsOn=%lld blState=%lld blsState=%lld locked=%lld\n",
+			    mode, pwr, seen, __atomic_load_n(&completed_count, __ATOMIC_SEQ_CST), pending.number,
+			    call_ll(bl, "screenIsOn", -1), call_ll(bl, "backlightState", -1),
+			    call_ll(bls, "backlightState", -1), call_ll(ls, "isUILocked", -1));
+			say(line);
+		}
+		if (pwr != 0) {
+			return;
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if (__atomic_load_n(&transitions, __ATOMIC_SEQ_CST) != seen ||
+			    __atomic_load_n(&last_display_power, __ATOMIC_SEQ_CST) != 0) {
+				return;
+			}
+			try_wake_fallback();
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				if (__atomic_load_n(&transitions, __ATOMIC_SEQ_CST) == seen &&
+				    __atomic_load_n(&last_display_power, __ATOMIC_SEQ_CST) == 0) {
+					log_wake_methods("SBBacklightController");
+					log_wake_methods("BLSBacklight");
+					log_wake_methods("SBLockHardwareButton");
+				}
+			});
+		});
+	});
+	say("hakios: SpringBoard: lock-button wake guard armed (com.hakios.button.lock.wake)\n");
 }
 
 static double
@@ -264,6 +463,7 @@ backlight_init(void)
 
 	idle_timer_init();
 	mode_name_init();
+	wake_fallback_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;
 	if (m == NULL || done == NULL) {

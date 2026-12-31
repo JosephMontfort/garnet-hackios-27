@@ -278,6 +278,7 @@ static struct {
 	uint8_t *                       kpixels;
 	size_t                          bytes;
 	uint64_t                        phys;
+	int                             idleRc;        /* retain count of physMem/memory when idle (kmap in XNU adds internal retains) */
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
 } gScanoutSlot[SCANOUT_SLOTS];
@@ -449,8 +450,8 @@ MiniIOSurface::free(void)
 		IOLockLock(gScanoutLock);
 		for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 			if (gScanoutSlot[i].physMem == scanoutMem) {
-				/* gScanoutSlot[i].kmap holds a permanent retain on physMem alongside physMem and s->scanoutMem. */
-				const int baseRc = gScanoutSlot[i].kmap != NULL ? 3 : 2;
+				/* Slot's own idle retainers (recorded at creation) + s->scanoutMem (released right below). */
+				const int baseRc = (gScanoutSlot[i].idleRc > 0 ? gScanoutSlot[i].idleRc : 2) + 1;
 				if (scanoutMem->getRetainCount() <= baseRc) {
 					gScanoutSlot[i].busy = false;
 					gScanoutSlot[i].lingering = false;
@@ -580,6 +581,7 @@ MiniIOSurfaceSetScanoutSplash(uint32_t width, uint32_t height, uint64_t basePhys
 		gScanoutSlot[i].kpixels = (uint8_t *) kmap->getVirtualAddress();
 		gScanoutSlot[i].bytes = slotBytes;
 		gScanoutSlot[i].phys = phys;
+		gScanoutSlot[i].idleRc = md->getRetainCount();
 		gScanoutSlot[i].busy = false;
 		gScanoutSlot[i].lingering = false;
 		made++;
@@ -589,8 +591,9 @@ MiniIOSurfaceSetScanoutSplash(uint32_t width, uint32_t height, uint64_t basePhys
 		gScanoutHeight = height;
 	}
 	IOLockUnlock(gScanoutLock);
-	IOLog("MiniIOSurface: scanout-splash: %u WC zero-copy slots of %lu KB at %#llx for %ux%u frames\n",
-	    made, (unsigned long) (slotBytes >> 10), (unsigned long long) basePhys, width, height);
+	IOLog("MiniIOSurface: scanout-splash: %u WC zero-copy slots of %lu KB at %#llx for %ux%u frames (idleRc=%d)\n",
+	    made, (unsigned long) (slotBytes >> 10), (unsigned long long) basePhys, width, height,
+	    made != 0 ? gScanoutSlot[0].idleRc : 0);
 	return made;
 }
 
@@ -995,35 +998,47 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
 			uint8_t * splashZero = NULL;
-			IOLockLock(gScanoutLock);
-			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-				/* (a piece whose last holder has let go since its surface did; kmap permanently retains physMem) */
-				IOMemoryDescriptor * held = gScanoutSlot[i].physMem != NULL ? gScanoutSlot[i].physMem :
-				    (IOMemoryDescriptor *) gScanoutSlot[i].memory;
-				const int idleRc = (gScanoutSlot[i].physMem != NULL && gScanoutSlot[i].kmap != NULL) ? 2 : 1;
-				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && held != NULL && held->getRetainCount() <= idleRc) {
-					gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
-					IOLog("MiniIOSurface: scanout: piece %u let go at last (rc=%d): given again\n", i, held->getRetainCount());
+			for (unsigned attempt = 0; attempt < 2 && s->memory == NULL && s->scanoutMem == NULL; attempt++) {
+				bool anyLingering = false;
+				IOLockLock(gScanoutLock);
+				for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+					/* (a piece whose last holder has let go since its surface did; kmap permanently retains physMem) */
+					IOMemoryDescriptor * held = gScanoutSlot[i].physMem != NULL ? gScanoutSlot[i].physMem :
+					    (IOMemoryDescriptor *) gScanoutSlot[i].memory;
+					const int idleRc = gScanoutSlot[i].idleRc > 0 ? gScanoutSlot[i].idleRc : 1;
+					if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && held != NULL) {
+						if (held->getRetainCount() <= idleRc) {
+							gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
+							IOLog("MiniIOSurface: scanout: piece %u let go at last (rc=%d): given again\n", i, held->getRetainCount());
+						} else {
+							anyLingering = true;
+						}
+					}
 				}
-			}
-			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL && s->scanoutMem == NULL; i++) {
-				if (gScanoutSlot[i].physMem != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].bytes >= round_page_64((uint64_t) alloc + 4 * (uint64_t) bpr) + PAGE_SIZE) {
-					gScanoutSlot[i].busy = true;
-					s->scanoutMem = gScanoutSlot[i].physMem;
-					s->scanoutMem->retain();
-					s->scanoutPhys = gScanoutSlot[i].phys;
-					s->scanoutSplash = true;
-					splashZero = gScanoutSlot[i].kpixels;
-				} else if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
-					gScanoutSlot[i].busy = true;
-					s->memory = gScanoutSlot[i].memory;
-					s->memory->retain();
-					s->scanoutPhys = gScanoutSlot[i].phys;
+				for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL && s->scanoutMem == NULL; i++) {
+					if (gScanoutSlot[i].physMem != NULL && !gScanoutSlot[i].busy &&
+					    gScanoutSlot[i].bytes >= round_page_64((uint64_t) alloc + 4 * (uint64_t) bpr) + PAGE_SIZE) {
+						gScanoutSlot[i].busy = true;
+						s->scanoutMem = gScanoutSlot[i].physMem;
+						s->scanoutMem->retain();
+						s->scanoutPhys = gScanoutSlot[i].phys;
+						s->scanoutSplash = true;
+						splashZero = gScanoutSlot[i].kpixels;
+					} else if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
+					    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+						gScanoutSlot[i].busy = true;
+						s->memory = gScanoutSlot[i].memory;
+						s->memory->retain();
+						s->scanoutPhys = gScanoutSlot[i].phys;
+					}
 				}
+				IOLockUnlock(gScanoutLock);
+				/* If all slots are busy and at least one is lingering on a kept GPU ref, trim GPU caches and retry once. */
+				if (s->memory == NULL && s->scanoutMem == NULL && attempt == 0 && anyLingering && hakios_gpu_trim_all() != 0) {
+					continue;
+				}
+				break;
 			}
-			IOLockUnlock(gScanoutLock);
 			if (s->scanoutMem != NULL && splashZero != NULL) {
 				volatile uint64_t * zp = (volatile uint64_t *) splashZero;
 				for (size_t z = 0; z < alloc / 8; z++) {

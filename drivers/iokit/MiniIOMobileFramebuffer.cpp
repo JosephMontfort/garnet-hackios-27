@@ -89,6 +89,7 @@ enum {
 	kFBMethodGetBlock               = 79,
 	kFBMethodSwapCancelAll          = 81,
 	kFBMethodGetProtectionOptions   = 82,
+	kFBMethodCopyDisplayedFrame     = 127,
 };
 
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
@@ -100,8 +101,10 @@ enum {
 #define SWAP_DEST(layer)        (0xc4 + 16 * (layer))   /* x, y, width, height on the display */
 #define SWAP_LAYERS_SET         0x104                   /* bit per layer given in this swap */
 #define SWAP_LAYERS_CLEARED     0x108
-#define SWAP26_SIZE             0x588                   /* Darwin 26's request ... */
+#define SWAP26_SIZE             0x588                   /* Darwin 26 / 27.0-27.2 request (up to 0x6e0 in 24B119) ... */
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
+#define SWAP27_3_SIZE           0x830                   /* Darwin 27.3.1 (24C101) request ... */
+#define SWAP27_3_SHIFT          0x88                    /* ... with these fields 0x88 further on (IOMobileFramebuffer SwapBegin/SwapSetLayer) */
 #define SWAP_LAYERS             4
 
 #define kFBNotifyVSync          5
@@ -922,6 +925,7 @@ public:
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
+	IOReturn copyDisplayedFrame(uint32_t destSid, uint32_t * outW, uint32_t * outH, uint32_t * outSwap);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,
@@ -2045,6 +2049,120 @@ IOMobileFramebuffer::flipQuiesce(void)
 	loader_screen_shown(0);
 }
 
+/*
+ * Copy the live displayed frame into a userland-owned BGRA MiniIOSurface (`destSid`),
+ * scaling with nearest-neighbor if the destination dimensions differ from the source.
+ * Used by replayd (libhakios-replayd.dylib) to drive screen recording without Apple's
+ * closed virtual-display FigScreenCapture pipeline.
+ *
+ * When destSid == 0, only returns the current logical display size and swap ID.
+ */
+IOReturn
+IOMobileFramebuffer::copyDisplayedFrame(uint32_t destSid, uint32_t * outW, uint32_t * outH, uint32_t * outSwap)
+{
+	if (fLock == NULL) {
+		return kIOReturnNotReady;
+	}
+	if (destSid == 0) {
+		IOLockLock(fLock);
+		*outW = fWidth;
+		*outH = fHeight;
+		*outSwap = (fPendingSurface != NULL && fPendingSwapID != 0) ? fPendingSwapID : fFrontSwapID;
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+
+	MiniIOSurface * dest = MiniIOSurfaceCopy(destSid);
+	if (dest == NULL) {
+		return kIOReturnBadArgument;
+	}
+	const uint32_t dstW = dest->info.width;
+	const uint32_t dstH = dest->info.height;
+	const uint32_t dstBpr = dest->info.bytesPerRow;
+	if (dest->kpixels == NULL || dest->clientReadOnly || dest->info.bytesPerElement != 4 ||
+	    dstW == 0 || dstH == 0 || dstBpr < dstW * 4 ||
+	    !dest->holds((uint64_t) (dstH - 1) * dstBpr, (uint64_t) dstW * 4)) {
+		MiniIOSurfaceDrop(dest);
+		return kIOReturnBadArgument;
+	}
+
+	MiniIOSurface * src = NULL;
+	uint32_t swapId = 0;
+	bool copied = false;
+
+	IOLockLock(fLock);
+	MiniIOSurface * live = (fPendingSurface != NULL) ? fPendingSurface : fFrontSurface;
+	swapId = (fPendingSurface != NULL && fPendingSwapID != 0) ? fPendingSwapID : fFrontSwapID;
+	if (live != NULL) {
+		src = MiniIOSurfaceCopy(live->sid);
+		if (src != NULL) {
+			OSIncrementAtomic((volatile SInt32 *) &src->shownReading);
+		}
+	}
+	if (src != NULL) {
+		IOLockUnlock(fLock);
+		const uint32_t srcW = src->info.width;
+		const uint32_t srcH = src->info.height;
+		const uint32_t srcBpr = src->info.bytesPerRow;
+		if (src->kpixels != NULL && src->info.bytesPerElement == 4 && srcW > 0 && srcH > 0 &&
+		    srcBpr >= srcW * 4 && src->holds((uint64_t) (srcH - 1) * srcBpr, (uint64_t) srcW * 4)) {
+			const uint8_t * sBase = src->pixels();
+			uint8_t * dBase = dest->pixels();
+			if (srcW == dstW && srcH == dstH) {
+				const size_t rowBytes = (size_t) dstW * 4;
+				for (uint32_t y = 0; y < dstH; y++) {
+					memcpy(dBase + (size_t) y * dstBpr, sBase + (size_t) y * srcBpr, rowBytes);
+				}
+			} else {
+				for (uint32_t y = 0; y < dstH; y++) {
+					const uint32_t sy = (uint32_t) (((uint64_t) y * srcH) / dstH);
+					const uint32_t * sRow = (const uint32_t *) (sBase + (size_t) sy * srcBpr);
+					uint32_t * dRow = (uint32_t *) (dBase + (size_t) y * dstBpr);
+					for (uint32_t x = 0; x < dstW; x++) {
+						const uint32_t sx = (uint32_t) (((uint64_t) x * srcW) / dstW);
+						dRow[x] = sRow[sx];
+					}
+				}
+			}
+			copied = true;
+		}
+		if (OSDecrementAtomic((volatile SInt32 *) &src->shownReading) == 1) {
+			thread_wakeup((event_t) &gShownWake);
+		}
+		MiniIOSurfaceDrop(src);
+	} else {
+		/* Fallback when no zero-copy scanout surface is attached: sample active framebuffer memory. */
+		const unsigned idx = (fFlipCount > 0 && fFront < fFlipCount) ? fFront : 0;
+		const uint8_t * fb = (fFlipCount > 0 && fFlipVirt[idx] != NULL) ? fFlipVirt[idx] : fBase;
+		if (fb != NULL && fPanelWidth > 0 && fPanelHeight > 0 && fRowBytes >= fPanelWidth * 4) {
+			uint8_t * dBase = dest->pixels();
+			for (uint32_t y = 0; y < dstH; y++) {
+				const uint32_t sy = (uint32_t) (((uint64_t) y * fPanelHeight) / dstH);
+				const uint32_t * sRow = (const uint32_t *) (fb + (size_t) sy * fRowBytes);
+				uint32_t * dRow = (uint32_t *) (dBase + (size_t) y * dstBpr);
+				for (uint32_t x = 0; x < dstW; x++) {
+					const uint32_t sx = (uint32_t) (((uint64_t) x * fPanelWidth) / dstW);
+					dRow[x] = sRow[sx];
+				}
+			}
+			copied = true;
+		}
+		IOLockUnlock(fLock);
+	}
+
+	if (copied && dest->kbase != NULL) {
+		OSIncrementAtomic((volatile SInt32 *) &dest->shared()->seed);
+	}
+	MiniIOSurfaceDrop(dest);
+	if (!copied) {
+		return kIOReturnNotReady;
+	}
+	*outW = dstW;
+	*outH = dstH;
+	*outSwap = swapId;
+	return kIOReturnSuccess;
+}
+
 extern "C" void
 hakios_display_quiesce(void)
 {
@@ -2908,9 +3026,30 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
-	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
+	/* Keep CPU/GPU/DDR boosted across active >=25 Hz animations (scroll inertia, app springs)
+	 * without letting sparse 1-10 Hz idle redraws (clock ticks, cursor blinks) pin clocks. */
+	{
+		static uint64_t lastShowAt;
+		static uint32_t fastSwapStreak;
+		uint64_t dtNs = 0;
+
+		if (lastShowAt != 0 && began >= lastShowAt) {
+			absolutetime_to_nanoseconds(began - lastShowAt, &dtNs);
+		}
+		lastShowAt = began;
+		if (dtNs > 0 && dtNs <= 40ull * NSEC_PER_MSEC) {
+			if (fastSwapStreak < 2u) {
+				fastSwapStreak++;
+			}
+			if (fastSwapStreak >= 2u) {
+				hakios_cpufreq_hint();
+			}
+		} else {
+			fastSwapStreak = 0;
+		}
+	}
 	uint64_t spike_enter = began, spike_after_stale = began, spike_after_gpu = began;
 	uint64_t spike_after_settle = began, spike_after_copy = began;
 	uint32_t spike_flags = 0;
@@ -4005,9 +4144,22 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
 			return kIOReturnBadArgument;
 		}
+		if (args->structureInputSize >= SWAP27_3_SIZE) {
+			/*
+			 * Darwin 27.3.1 (24C101) request (0x830 bytes): SwapBegin zeroes 0x830 bytes and writes
+			 * swap_id at +0xd8; SwapSetLayer writes surfaces at +0xdc, source rects at +0xec,
+			 * enabled flags at +0x12c, dest rects at +0x14c, layers_set at +0x18c, layers_cleared
+			 * at +0x190 -- all uniformly 0x88 further on than Darwin 16.5 (0x46c bytes).
+			 */
+			uint8_t old[SWAP_SIZE];
+
+			memcpy(old, (const uint8_t *) args->structureInput + SWAP27_3_SHIFT, SWAP_SIZE);
+			fOwner->present(old);
+			return kIOReturnSuccess;
+		}
 		if (args->structureInputSize >= SWAP26_SIZE) {
 			/*
-			 * Darwin 26's request (0x588 bytes) is Darwin 16.5's with 0x48 bytes more ahead of the swap's own
+			 * Darwin 26's request (0x588 bytes, up to 0x6e0 in 24B119) is Darwin 16.5's with 0x48 bytes more ahead of the swap's own
 			 * fields: the ID, the layers' surfaces, source rectangles, flags, destination rectangles and the
 			 * masks of the layers set and cleared all sit 0x48 further on (kern_SwapBegin/SwapSetLayer in
 			 * IOMobileFramebuffer.framework). Seen from there it is the old one.
@@ -4089,6 +4241,22 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		out[0] = mach_absolute_time();
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
+
+	case kFBMethodCopyDisplayedFrame: {
+		if (args->scalarInputCount < 1 || args->scalarOutputCount < 3) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t outW = 0, outH = 0, outSwap = 0;
+		IOReturn rc = fOwner->copyDisplayedFrame((uint32_t) in[0], &outW, &outH, &outSwap);
+		if (rc != kIOReturnSuccess) {
+			return rc;
+		}
+		out[0] = outW;
+		out[1] = outH;
+		out[2] = outSwap;
+		args->scalarOutputCount = 3;
+		return kIOReturnSuccess;
+	}
 
 	default:
 		break;

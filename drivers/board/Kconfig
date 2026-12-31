@@ -361,4 +361,10 @@ config PROFILER
 	help
 	  Where the threads of the process hakios_prof=NAME are, sampled (board/cputop.c and the profiler it starts).
 
+config HAKIOS_FAIRPLAY_PAGER
+	bool "FairPlay page-decryption pager (/dev/hakios_fp)"
+	default y
+	help
+	  XNU text_crypter pager for on-device FairPlay-encrypted App Store binaries (board/hakios_fairplay.c; disable with fp_pager=0).
+
 endmenu

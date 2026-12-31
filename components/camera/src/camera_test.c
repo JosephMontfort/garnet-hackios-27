@@ -377,7 +377,7 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 		first_seq = first_seq ? first_seq : f->sequence;
 		isp_measure(&isp, f, raw, &s);
 		if (awb) {
-			isp_awb(&isp, &s);
+			isp_awb(&isp, f, &s);
 		}
 		if (ae && isp_ae(&isp, f, &s, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
 			perror("camera_test: the exposure");

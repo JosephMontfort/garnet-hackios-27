@@ -635,6 +635,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `trace_sysctl` | hakios: boot-arg trace_sysctl=1 logs the names a process asks for that this kernel has not got ("sysctl: launchd[1] has no security.mac.foo"), the first 300 of them: a newer userland than the kernel looks up sysctls the kernel never had, and often abort()s on the answer. |
+| `crash_log` | Optional (default 0, off): `crash_log=1` extends `hakios: crash` reports for all crashing apps/daemons with `x4..x7`/`x19..x28`/`fp`/`cpsr`, 8 instruction words around `pc`, the main executable base/path, and matched non-shared-cache image bases for `pc`/`lr`/frames. Rate-limited to 40 detailed dumps per boot. |
 
 ### `iokit/Kernel/IOUserClient.cpp`
 

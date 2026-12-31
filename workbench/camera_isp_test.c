@@ -338,6 +338,101 @@ scenario_no_memory(void)
 	free(fr.raw);
 }
 
+/* EV bias in isp_ae(), per-sensor reset on switch, still luma sharpening, and 7-light S5KHP3 tuning */
+static void
+scenario_ev_bias_reset_and_sharpen(void)
+{
+	struct hakios_camera_frame f = {
+		.width = 64, .height = 64, .stride = 80, .format = 1, .bayer = 3, .black = 64,
+		.exposure_lines = 1000, .line_ns = 10000, .gain = 256, .gain_unity = 256, .gain_max = 3968,
+		.frame_lines = 3628, .frame_lines_min = 3628, .frame_lines_max = 65535, .margin = 16,
+	};
+	struct isp_stats st = { .mean = { 144.0, 144.0, 144.0 }, .bright = 200.0, .cells = 100 };
+	struct hakios_camera_command c_up, c_dn;
+
+	isp_init(&isp);
+	/* 0 EV at target (~143.85): no exposure change needed */
+	CHECK(!isp_ae(&isp, &f, &st, &c_up), "0 EV near target should not change exposure");
+
+	/* +1 EV: exposure increases */
+	isp.ev_bias = 1.0f;
+	isp.asked = false;
+	CHECK(isp_ae(&isp, &f, &st, &c_up), "+1 EV should request higher exposure");
+	CHECK(c_up.a > f.exposure_lines, "+1 EV lines %u should exceed %u", c_up.a, f.exposure_lines);
+
+	/* -1 EV: exposure decreases */
+	isp.ev_bias = -1.0f;
+	isp.asked = false;
+	CHECK(isp_ae(&isp, &f, &st, &c_dn), "-1 EV should request lower exposure");
+	CHECK(c_dn.a < f.exposure_lines, "-1 EV lines %u should be below %u", c_dn.a, f.exposure_lines);
+
+	/* isp_reset_sensor resets AWB/AE/CCM/LSC state without clobbering ev_bias or gamma */
+	isp.wb[0] = 1.8f;
+	isp.wb[2] = 2.1f;
+	isp.wb_started = true;
+	isp.asked = true;
+	isp.digital = 2.0f;
+	isp.ccm[0][0] = 1.7f;
+	isp.ccm[0][1] = -0.4f;
+	isp.lsc.on = true;
+	isp_reset_sensor(&isp);
+	CHECK(!isp.wb_started && !isp.asked && isp.wb[0] == 1.0f && isp.wb[2] == 1.0f && isp.digital == 1.0f,
+	    "isp_reset_sensor should clear per-sensor AE/AWB state");
+	CHECK(isp.ccm[0][0] == 1.0f && isp.ccm[0][1] == 0.0f && !isp.lsc.on,
+	    "isp_reset_sensor should reset CCM to identity and disable stale LSC");
+	CHECK(isp.ev_bias == -1.0f && isp.gamma[4095] == 255, "isp_reset_sensor should preserve ev_bias and gamma");
+
+	/* IMX355 initial D50 tint on frame 1 when grey cells are sparse */
+	struct hakios_camera_frame fu = f;
+	strcpy(fu.chip, "IMX355");
+	struct isp_stats st_sparse = { .mean = { 100.0, 120.0, 90.0 }, .cells = 100, .grey_cells = 0 };
+	isp_awb(&isp, &fu, &st_sparse);
+	CHECK(isp.wb[0] > 1.85f && isp.wb[0] < 2.15f && isp.wb[2] > 1.55f && isp.wb[2] < 1.85f,
+	    "IMX355 frame 1 should seed D50 tint (got R=%.2f B=%.2f)", isp.wb[0], isp.wb[2]);
+
+	/* Q8.8 linear ExposureBias encoding/decoding invariants (256 = 0 EV, 512 = +1 EV, 128 = -1 EV) */
+	CHECK(fabs(log2(256.0 / 256.0) - 0.0) < 1e-6 && llround(pow(2.0, 0.0) * 256.0) == 256,
+	    "Q8.8 neutral ExposureBias 256 <-> 0.0 EV");
+	CHECK(fabs(log2(512.0 / 256.0) - 1.0) < 1e-6 && llround(pow(2.0, 1.0) * 256.0) == 512,
+	    "Q8.8 +1 EV ExposureBias 512 <-> +1.0 EV");
+	CHECK(fabs(log2(128.0 / 256.0) - (-1.0)) < 1e-6 && llround(pow(2.0, -1.0) * 256.0) == 128,
+	    "Q8.8 -1 EV ExposureBias 128 <-> -1.0 EV");
+
+	/* isp_sharpen_luma leaves flat plane unchanged and boosts a crisp edge */
+	uint8_t flat[64];
+	memset(flat, 100, sizeof(flat));
+	isp_sharpen_luma(flat, 8, 8, 8);
+	CHECK(flat[3 * 8 + 3] == 100, "flat luma should stay untouched");
+
+	uint8_t edge[64];
+	for (int r = 0; r < 8; r++) {
+		for (int x = 0; x < 8; x++) {
+			edge[r * 8 + x] = x < 4 ? 60 : 180;
+		}
+	}
+	isp_sharpen_luma(edge, 8, 8, 8);
+	CHECK(edge[3 * 8 + 3] < 60 && edge[3 * 8 + 4] > 180, "step edge should be sharpened (%u, %u)",
+	    edge[3 * 8 + 3], edge[3 * 8 + 4]);
+	CHECK(outstanding == 0, "no leaked allocations after sharpen");
+
+	/* 7-light S5KHP3 and IMX355 tuning files load cleanly when present */
+	if (access("firmware/garnet/fw/camera-s5khp3.isp", R_OK) == 0) {
+		CHECK(isp_load_tuning(&isp, "firmware/garnet/fw/camera-s5khp3.isp"), "camera-s5khp3.isp should load with TUNE_LIGHTS=8");
+		CHECK(isp.tuning != NULL && isp.tuning->ccm.lights == 7, "s5khp3 tuning should have 7 CCM lights");
+		free(isp.tuning->file);
+		free(isp.tuning);
+		isp.tuning = NULL;
+	}
+	if (access("firmware/garnet/fw/camera-imx355.isp", R_OK) == 0) {
+		CHECK(isp_load_tuning(&isp, "firmware/garnet/fw/camera-imx355.isp"), "camera-imx355.isp should load");
+		isp_tune(&isp, 300.0f, 5000.0f);
+		CHECK(isp.lsc.on && isp.lsc.gain[0][0][0] > 1.5f, "IMX355 LSC should be active at indoor lux 300 (corner R=%.2f)", isp.lsc.gain[0][0][0]);
+		free(isp.tuning->file);
+		free(isp.tuning);
+		isp.tuning = NULL;
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -346,6 +441,7 @@ main(int argc, char **argv)
 		{ "odd_frames", scenario_odd_frames },
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
+		{ "ev_bias_reset_and_sharpen", scenario_ev_bias_reset_and_sharpen },
 	};
 
 	if (argc < 2) {

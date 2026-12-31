@@ -76,11 +76,28 @@ static unsigned link_changes_n;
 static bool link_up;
 
 void
+hakios_net_input_unit_parts(unsigned unit, const uint8_t *hdr, size_t hdr_len, const uint8_t *body, size_t body_len)
+{
+	size_t total = hdr_len + body_len;
+
+	inputs++;
+	last_input_length = total < sizeof(last_input) ? total : sizeof(last_input);
+	if (hdr_len != 0) {
+		size_t n = hdr_len < last_input_length ? hdr_len : last_input_length;
+
+		memcpy(last_input, hdr, n);
+	}
+	if (body_len != 0 && hdr_len < last_input_length) {
+		size_t n = body_len < (last_input_length - hdr_len) ? body_len : (last_input_length - hdr_len);
+
+		memcpy(last_input + hdr_len, body, n);
+	}
+}
+
+void
 hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 {
-	inputs++;
-	last_input_length = length < sizeof(last_input) ? length : sizeof(last_input);
-	memcpy(last_input, frame, last_input_length);
+	hakios_net_input_unit_parts(unit, frame, length, NULL, 0);
 }
 
 bool hakios_net_attach(const struct hakios_net_link *link) { return link->unit == 1; }
@@ -355,6 +372,98 @@ static void new_dns_bounces_the_link(void) { new_session(IP(1, 1, 1, 1), IP(8, 8
 static void new_second_dns_bounces_the_link(void) { new_session(IP(8, 8, 8, 8), 0, 1500, "UDU"); }
 static void new_mtu_bounces_the_link(void) { new_session(IP(8, 8, 8, 8), IP(8, 8, 4, 4), 1400, "UDU"); }
 
+/* ---- 6: IPv6 ND (RS->RA, NS->NA), DAD drop, unicast IPv6 forwarding, dual-stack link lifetime ------------- */
+
+static size_t
+icmp6_frame(const uint8_t *dst_mac, const uint8_t *src_ip, const uint8_t *dst_ip, uint8_t type, const uint8_t *target)
+{
+	uint8_t *ip = frame + 14, *icmp = ip + 40;
+	size_t plen = target != NULL ? 24 : 8;
+
+	memset(frame, 0, sizeof(frame));
+	memcpy(frame, dst_mac, 6);
+	memcpy(frame + 6, cell_mac, 6);
+	put16(frame + 12, 0x86dd);
+	ip[0] = 0x60;
+	put16(ip + 4, (uint32_t)plen);
+	ip[6] = 58; ip[7] = 255;
+	memcpy(ip + 8, src_ip, 16);
+	memcpy(ip + 24, dst_ip, 16);
+	icmp[0] = type;
+	if (target != NULL) {
+		memcpy(icmp + 8, target, 16);
+	}
+	put16(icmp + 2, icmpv6_checksum(src_ip, dst_ip, icmp, plen));
+	return 14 + 40 + plen;
+}
+
+static void
+ipv6_nd_and_forward(void)
+{
+	static const uint8_t addr6[16] = { 0x24, 0x09, 0x40, 0xf4, 0x10, 0x2b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+	static const uint8_t gw6[16] = { 0x24, 0x09, 0x40, 0xf4, 0x10, 0x2b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+	static const uint8_t dns1[16] = { 0x24, 0x05, 0x02, 0x00, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+	static const uint8_t dns2[16] = { 0x24, 0x05, 0x02, 0x00, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+	static const uint8_t client_ll[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x00, 0x68, 0x61, 0xff, 0xfe, 0x6b, 0x69, 0x01 };
+	static const uint8_t all_routers[16] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+	static const uint8_t all_routers_mac[6] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x02 };
+	static const uint8_t unspec[16] = { 0 };
+	static const uint8_t remote6[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 };
+	uint8_t *ip;
+	size_t len;
+
+	hakios_cell_attach();
+	hakios_cell_session_v6(true, addr6, 64, gw6, dns1, dns2, 1400);
+	CHECK(strcmp(link_changes, "U") == 0 && session6.up && !session.up, "IPv6-only session brings en1 UP: %s", link_changes);
+	/* Unsolicited RA emitted immediately on session6 UP with PIO flags 0x40 (L=0 off-link, A=1 SLAAC) */
+	CHECK(inputs == 1 && last_input[12] == 0x86 && last_input[13] == 0xdd && last_input[14 + 40] == 134, "unsolicited RA emitted");
+	CHECK(last_input[14 + 40 + 16 + 8 + 8 + 3] == 0x40, "unsolicited RA PIO flags == 0x40 (got %#x)", last_input[14 + 40 + 16 + 8 + 8 + 3]);
+
+	/* RS -> RA with prefix /64, MTU 1400, 2 RDNSS entries, PIO L=0 A=1 */
+	CHECK(send_frame(icmp6_frame(all_routers_mac, client_ll, all_routers, 133, NULL)), "RS answered");
+	CHECK(inputs == 2 && last_input[12] == 0x86 && last_input[13] == 0xdd && last_input[14 + 40] == 134, "RA emitted");
+	CHECK(last_input_length == 14 + 40 + 16 + 8 + 8 + 32 + 40, "RA size includes SLLAO+MTU+Prefix+2xRDNSS: %zu", last_input_length);
+	CHECK(last_input[14 + 40 + 16 + 8 + 8 + 3] == 0x40, "solicited RA PIO flags == 0x40 (got %#x)", last_input[14 + 40 + 16 + 8 + 8 + 3]);
+	CHECK(memcmp(last_input + 14 + 40 + 16 + 8 + 8 + 16, addr6, 8) == 0, "RA prefix matches /64");
+	CHECK(to_modem == 0, "RS not sent to modem");
+
+	/* NS for router_ll -> NA */
+	CHECK(send_frame(icmp6_frame(router_mac, client_ll, router_ll, 135, router_ll)), "NS for router_ll answered");
+	CHECK(inputs == 3 && last_input[14 + 40] == 136 && last_input[14 + 40 + 4] == 0xe0, "solicited NA emitted");
+
+	/* DAD NS for our own address -> dropped, not sent to modem */
+	CHECK(!send_frame(icmp6_frame(all_routers_mac, unspec, all_nodes_v6, 135, addr6)), "DAD NS dropped");
+	CHECK(inputs == 3 && to_modem == 0, "DAD NS neither answered nor forwarded");
+
+	/* Unicast IPv6 to router_mac with 4 bytes of trailing Ethernet pad -> trimmed to 40 + plen (48 B) */
+	memset(frame, 0, sizeof(frame));
+	memcpy(frame, router_mac, 6);
+	memcpy(frame + 6, cell_mac, 6);
+	put16(frame + 12, 0x86dd);
+	ip = frame + 14;
+	ip[0] = 0x60; put16(ip + 4, 8); ip[6] = 17; ip[7] = 64;
+	memcpy(ip + 8, addr6, 16);
+	memcpy(ip + 24, remote6, 16);
+	len = 14 + 40 + 8;
+	CHECK(send_frame(len + 4) && to_modem == 1 && cell_count.to_modem_v6 == 1, "unicast IPv6 forwarded");
+	CHECK(last_to_modem_length == len - 14 && memcmp(last_to_modem, frame + 14, len - 14) == 0, "raw IPv6 payload trimmed of Ethernet pad");
+
+	/* Incoming IPv6 packet from modem on mux 1 */
+	from_modem[0].mux = CELL_MUX;
+	memcpy(from_modem[0].packet, frame + 14, 48);
+	from_modem[0].length = 48;
+	from_modem_n = 1;
+	cell_poll();
+	CHECK(inputs == 4 && cell_count.from_modem_v6 == 1 && last_input[12] == 0x86 && last_input[13] == 0xdd, "RX IPv6 delivered");
+
+	/* Adding/dropping IPv4 bounces en1 for DHCP yet keeps en1 UP while session6 is up; dropping IPv6 takes en1 down */
+	hakios_cell_session(true, IP(10, 20, 30, 40), 0, 0, IP(8, 8, 8, 8), 0, 1400);
+	hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
+	CHECK(link_up && strcmp(link_changes, "UDUDU") == 0, "en1 stays UP while session6 is up: %s", link_changes);
+	hakios_cell_session_v6(false, unspec, 0, unspec, unspec, unspec, 0);
+	CHECK(!link_up && strcmp(link_changes, "UDUDUD") == 0, "en1 goes down when both v4 and v6 are down: %s", link_changes);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -366,6 +475,7 @@ main(int argc, char **argv)
 		{ "data_path_stopped", data_path_stopped }, { "other_mux_dropped", other_mux_dropped },
 		{ "new_dns_bounces_the_link", new_dns_bounces_the_link }, { "new_second_dns_bounces_the_link", new_second_dns_bounces_the_link },
 		{ "new_mtu_bounces_the_link", new_mtu_bounces_the_link },
+		{ "ipv6_nd_and_forward", ipv6_nd_and_forward },
 	};
 
 	if (argc < 2) {

@@ -7264,3 +7264,84 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+TEST(glitch_telemetry_counts_null_tex_splits_and_freshen_hoisting) {
+    Rig r;
+    auto color = target(r, 64, 64);
+    TextureDesc dd;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    dd.width = 64;
+    dd.height = 64;
+    dd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto depth = Texture::make(*r.gpu, dd, &why);
+    CHECK(depth != nullptr);
+    if (depth == nullptr) return;
+
+    RenderPass pass;
+    pass.color0 = color.get();
+    pass.load = LoadAction::kClear;
+    pass.store = StoreAction::kStore;
+    pass.depth = depth.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.depthStore = StoreAction::kDontCare;
+    pass.stencil = depth.get();
+    pass.stencilLoad = LoadAction::kClear;
+    pass.stencilStore = StoreAction::kDontCare;
+
+    // 1. Null-texture draw telemetry
+    {
+        Program nullProg = texProgram();
+        nullProg.fs.k.textures[0].isNull = 0;
+        Sampler smp = nearestClamp();
+        Bindings fsb;
+        fsb.samplers = {&smp};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+        CHECK(cb->draw(nullProg, pass, wholeDraw(6), Bindings{}, fsb));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().nullTexDraws, 1u);
+        CHECK_EQ(cb->counts().passSplits, 0u);
+        CHECK_EQ(cb->counts().gmemDepthDrops, 0u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+
+    // 2. Mid-GMEM-pass UBWC freshen() hoisting (when Mesa UBWC layout is built in)
+    TextureDesc cd;
+    cd.format = PixelFormat::kBGRA8Unorm;
+    cd.width = 256;
+    cd.height = 64;
+    cd.usage = kTextureUsageRead;
+    cd.compressed = true;
+    why.clear();
+    auto ct = Texture::make(*r.gpu, cd, &why);
+    if (ct == nullptr && why.find("this build has none") != std::string::npos) {
+        std::printf("       (no Mesa in this build: %s; freshen hoisting subcheck skipped)\n", why.c_str());
+        return;
+    }
+    CHECK(ct != nullptr);
+    if (ct == nullptr) return;
+    std::vector<uint8_t> rows(256 * 64 * 4, 0x5a);
+    CHECK(ct->replace(0, 0, 256, 64, rows.data(), 256 * 4, &why));
+    Sampler smp = nearestClamp();
+    Bindings fsb;
+    fsb.textures = {ct.get()};
+    fsb.samplers = {&smp};
+    const uint32_t copiesBefore = r.fake->stats().ubwcCopies;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMinDraws(1);
+    CHECK(cb->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+    CHECK(cb->draw(texProgram(), pass, wholeDraw(6), Bindings{}, fsb));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(cb->counts().freshenHoisted, 1u);
+    CHECK_EQ(cb->counts().freshenSplit, 0u);
+    CHECK_EQ(cb->counts().passSplits, 0u);
+    CHECK_EQ(cb->counts().gmemDepthDrops, 0u);
+    CHECK_EQ(r.fake->stats().ubwcCopies - copiesBefore, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}

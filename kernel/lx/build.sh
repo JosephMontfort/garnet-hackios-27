@@ -35,7 +35,7 @@
 #
 # usage: kernel/lx/build.sh [fetch|driver]   "fetch" stops when the driver's sources are there;
 #                                            "driver" compiles only the driver's own files
-set -e
+set -eo pipefail
 VERSION=7.0.14
 SHA256=de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)

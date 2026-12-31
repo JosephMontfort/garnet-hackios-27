@@ -261,6 +261,14 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		spmi_model_wr(address, value);
 	} else if (in_rsc(address)) {
 		rsc_wr((uint32_t)(address - b->rpmh.rsc), value);
+	} else if (ife != 0 && IS_SM7435() && address == ife + TFE640_GLOBAL_RESET && (value & 0x10000u)) {
+		*cell(address) = value;
+		*cell(ife + TFE640_IRQ_STATUS0) |= 1u;
+	} else if (ife != 0 && IS_SM7435() && address == ife + TFE640_IRQ_GLOBAL_CLEAR && (value & 1u)) {
+		*cell(address) = value;
+		*cell(ife + TFE640_IRQ_STATUS0) &= ~(*cell(ife + TFE640_IRQ_CLEAR0));
+		*cell(ife + TFE640_IRQ_STATUS1) &= ~(*cell(ife + TFE640_IRQ_CLEAR1));
+		*cell(ife + TFE640_IRQ_STATUS2) &= ~(*cell(ife + TFE640_IRQ_CLEAR2));
 	} else if (ife != 0 && (address == ife + IFE_IRQ_CLEAR0 || address == ife + BUS_IRQ_CLEAR1)) {
 		pthread_mutex_lock(&ife_model.lock);
 		if (address == ife + IFE_IRQ_CLEAR0 && (value & RDI0_SOF)) {
@@ -688,13 +696,111 @@ no_tables_no_frames(void)
 	    (unsigned long long)((mach_absolute_time() - from) / 1000000));
 }
 
+/*
+ * SM7435 TFE640 reset and top-IRQ register map (camera.ko cam_tfe640: global clear 0x1830, mask 0x1834..0x183c,
+ * clear 0x1840..0x1848, status 0x184c..0x1854) and Garnet front-sensor wiring (qcom,cam-sensor1: OV16A1Q).
+ */
+static void
+tfe640_reset_and_irq(void)
+{
+	struct hakios_board *b;
+
+	board = "garnet";
+	b = board_to_change();
+	CHECK(b->features & HAKIOS_HAS_CAMERA_SM7435, "garnet has camera-sm7435");
+	CHECK(b->cameras.sensors[0].name != NULL && b->cameras.sensors[1].name != NULL, "garnet has rear and front sensors");
+	CHECK(strcmp(b->cameras.sensors[1].name, "front") == 0 && strcmp(b->cameras.sensors[1].chip, "OV16A1Q") == 0,
+	    "front sensor is OV16A1Q");
+	CHECK(b->cameras.sensors[1].cci == 0 && b->cameras.sensors[1].cci_master == 0 &&
+	    b->cameras.sensors[1].sda == 49 && b->cameras.sensors[1].scl == 50 &&
+	    b->cameras.sensors[1].reset == 44 && b->cameras.sensors[1].mclk == 0 &&
+	    b->cameras.sensors[1].mclk_pin == 39 && b->cameras.sensors[1].csiphy == 3,
+	    "front sensor matches qcom,cam-sensor1 wiring");
+	CHECK(b->cameras.sensors[1].vana.kind == HAKIOS_SUPPLY_GPIO && b->cameras.sensors[1].vana.gpio == 58 &&
+	    b->cameras.sensors[1].vdig.kind == HAKIOS_SUPPLY_LDO && b->cameras.sensors[1].vdig.ldo == 2 &&
+	    b->cameras.sensors[1].vdig.mv == 1200 &&
+	    b->cameras.sensors[1].vio.kind == HAKIOS_SUPPLY_LDO && b->cameras.sensors[1].vio.ldo == 1 &&
+	    b->cameras.sensors[1].vio.mv == 1800,
+	    "front sensor supplies match gpio58/ldo2/ldo1");
+
+	ife = b->camera.ife;
+	csid = ife;
+	*cell(ife + TFE640_HW_VERSION) = 0x64000000u;
+	*cell(ife + TFE640_BUS_HW_VERSION) = 0x64000001u;
+	/* Pre-seed stale status bit 0 to confirm pre-reset clear runs before TFE640_GLOBAL_RESET */
+	*cell(ife + TFE640_IRQ_STATUS0) = 0x1u;
+	/* Ensure bogus/untouched offsets (0x1870, 0x3008, 0x30d4, 0x30d8, 0x3920..0x3928) are NOT overwritten by ife_config;
+	 * seed COMP_CFG0/1 non-zero to confirm ife_config clears them to 0 for standalone single-TFE0. */
+	*cell(ife + 0x1870) = 0x1f1f1f1fu;
+	*cell(ife + 0x3008) = 0xdead0008u;
+	*cell(ife + TFE640_BUS_COMP_CFG0) = 0x00200020u;
+	*cell(ife + TFE640_BUS_COMP_CFG1) = 0x00000020u;
+	*cell(ife + 0x30d4) = 0xdead00d4u;
+	*cell(ife + 0x30d8) = 0xdead00d8u;
+	*cell(ife + 0x3920) = 0xdead0920u;
+	*cell(ife + 0x3924) = 0xdead0924u;
+	*cell(ife + 0x3928) = 0xdead0928u;
+	CHECK(ife_config(0x40001000ull, 4096, 4096), "SM7435 ife_config succeeds: %s", log_text);
+	CHECK(ife_running, "ife_running set");
+	CHECK(*cell(ife + TFE640_GLOBAL_RESET) == 0x10000u, "TFE640_GLOBAL_RESET written");
+	CHECK(*cell(ife + TFE640_IRQ_STATUS0) == 0u, "TFE640_IRQ_STATUS0 cleared after reset");
+	CHECK(*cell(ife + TFE640_IRQ_MASK0) == 0xffffffffu && *cell(ife + TFE640_IRQ_MASK1) == 0xffffffffu &&
+	    *cell(ife + TFE640_IRQ_MASK2) == 0xffffffffu, "TFE640 top IRQs unmasked for poll telemetry");
+	CHECK(*cell(ife + TFE640_WM7_CFG) == TFE640_WM_CFG_FRAME_MODE, "WM7 enabled in TFE640 frame mode (0x10001, got %#x)",
+	    *cell(ife + TFE640_WM7_CFG));
+	CHECK(*cell(ife + TFE640_WM7_FRAME_INC) == 4096u, "WM7 frame_inc programmed");
+	CHECK(*cell(ife + TFE640_BUS_IRQ_MASK0) == 0xffffffffu && *cell(ife + TFE640_BUS_IRQ_MASK1) == 0xffffffffu,
+	    "TFE640 bus IRQs unmasked for poll telemetry");
+	CHECK(*cell(ife + TFE640_REG_UPDATE) == 0x2u, "RDI0 reg_update issued");
+	CHECK(*cell(ife + 0x1870) == 0x1f1f1f1fu, "old 0x1870 register left untouched");
+	/* Passing frame_inc=0 (as darwin_start does) must still program WM7_FRAME_INC = frame_bytes on TFE640 */
+	CHECK(ife_config(0x40000000ull, 20068160u, 0), "SM7435 ife_config with frame_inc=0 succeeds: %s", log_text);
+	CHECK(*cell(ife + TFE640_WM7_CFG) == 0x10001u, "WM7 remains in frame mode (got %#x)", *cell(ife + TFE640_WM7_CFG));
+	CHECK(*cell(ife + TFE640_WM7_FRAME_INC) == 20068160u, "WM7 frame_inc falls back to frame_bytes (got %u)",
+	    *cell(ife + TFE640_WM7_FRAME_INC));
+	CHECK(TFE640_IRQ_STATUS1 == 0x1850 && TFE640_IRQ_CLEAR1 == 0x1844 && TFE640_RDI0_SOF == 0x10u &&
+	    TFE640_RDI0_ERR_MASK == 0x00020200u, "TFE640 RDI0 SOF/ERR IRQ map matches camera.ko");
+	CHECK(TFE640_WM7_FRAMEDROP_PER == 0x3930 && TFE640_WM7_FRAMEDROP_PAT == 0x3934 &&
+	    TFE640_WM7_IRQ_SUB_PER == 0x3938 && TFE640_WM7_IRQ_SUB_PAT == 0x393c &&
+	    TFE640_WM7_ADDR_STATUS0 == 0x3968 && TFE640_WM7_ADDR_STATUS2 == 0x3970 &&
+	    TFE640_WM7_DEBUG_STATUS0 == 0x397c, "TFE640 WM7 register map matches camera.ko tfe640_bus_hw_info");
+	CHECK(*cell(ife + 0x3008) == 0xdead0008u && *cell(ife + 0x30d4) == 0xdead00d4u && *cell(ife + 0x30d8) == 0xdead00d8u &&
+	    *cell(ife + 0x3920) == 0xdead0920u && *cell(ife + 0x3924) == 0xdead0924u && *cell(ife + 0x3928) == 0xdead0928u,
+	    "TFE640 untouched bus/WM7 offsets (0x3008/0x30d4/0x30d8/0x3920..0x3928) left intact");
+	CHECK(*cell(ife + TFE640_WM7_STRIDE) == 0xffffu,
+	    "TFE640 WM7_STRIDE programmed to 0xffff per cam_tfe_bus_start_wm (got %#x)", *cell(ife + TFE640_WM7_STRIDE));
+	CHECK(*cell(ife + TFE640_BUS_COMP_CFG0) == 0u && *cell(ife + TFE640_BUS_COMP_CFG1) == 0u,
+	    "TFE640 COMP_CFG0/1 cleared to 0 for standalone single-TFE0 (got %#x/%#x)",
+	    *cell(ife + TFE640_BUS_COMP_CFG0), *cell(ife + TFE640_BUS_COMP_CFG1));
+
+	/* Verify CSID640 RX IRQ unmask and CSIPHY v1.2.3-n16 C-PHY common/trio ordering */
+	CHECK(csid_config(1, 3, 0x210u, 0, 4624, 3472, true), "SM7435 csid_config succeeds: %s", log_text);
+	CHECK(*cell(csid + CSID_CSI2_RX_CFG0) == 0x01202102u, "CSID640 wide phy=1 encodes 1-based phy_sel=2 (got %#x)",
+	    *cell(csid + CSID_CSI2_RX_CFG0));
+	CHECK(*cell(csid + CSID_CSI2_RX_IRQ_MASK) == 0x0fffffffu, "CSID640 CSI2 RX IRQ mask enabled");
+	CHECK(csid_config(3, 4, 0x3210u, 0, 4608, 3456, false), "SM7435 front csid_config succeeds: %s", log_text);
+	CHECK(*cell(csid + CSID_CSI2_RX_CFG0) == 0x00432103u, "CSID640 front phy=3 encodes 1-based phy_sel=4 (got %#x)",
+	    *cell(csid + CSID_CSI2_RX_CFG0));
+	CHECK(sensors_from_board(), "garnet sensors_from_board");
+	select_sensor(0);
+	csiphy = b->camera.csiphy + 0x2000u;
+	*cell(csiphy + 0x800) = 0;
+	CHECK(csiphy_common(0x2au, true), "SM7435 csiphy_common succeeds: %s", log_text);
+	CHECK(*cell(csiphy + 0x800) == 0x00u, "CSIPHY C-PHY leaves 0x800 at 0 until trios are programmed");
+	CHECK(csiphy_cphy(30, 4173333333ull), "SM7435 csiphy_cphy succeeds: %s", log_text);
+	CHECK(*cell(csiphy + 0x800) == 0x0eu && *cell(csiphy + 0x884) == 0x00u && *cell(csiphy + 0x88c) == 0x0cu,
+	    "CSIPHY common C-PHY regs set once after trios");
+	CHECK(*cell(csiphy + 0x9b4) == 0x08u && *cell(csiphy + 0xab4) == 0x08u && *cell(csiphy + 0xbb4) == 0x08u,
+	    "CSIPHY rate_reg set on all 3 trios");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
-		{ "second_bus", second_bus },
+		{ "second_bus", second_bus }, { "tfe640_reset_and_irq", tfe640_reset_and_irq },
 	};
 
 	if (argc < 2) {

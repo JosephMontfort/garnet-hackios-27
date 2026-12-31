@@ -1274,7 +1274,8 @@ mount_writable(void)
 	 */
 	jb = stat("/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/jb" :
 	    stat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
-	if (ok && jb != NULL) {
+	/* Graft /var/jb even if an unrelated var.skel entry failed, so Sileo/libsubstrate/prep.sh stay intact. */
+	if (jb != NULL) {
 		const char *to = "/private/var/jb";
 		int dirs = 0, entries = 0, grafted, users = 0;
 
@@ -1322,6 +1323,27 @@ mount_writable(void)
 			grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
 		}
 		grafted = own_tree("/private/var/jb/var/mobile", 501) && grafted;
+		/* Sileo downloads and inject_tweaks safe-mode sentinel require /private/var/mobile/tmp (0700 501:501). */
+		mkdir("/private/var/mobile/tmp", 0700);
+		(void)chown("/private/var/mobile/tmp", 501, 501);
+		/* Ensure /var/jb/Library/dpkg/status ends with \n\n so firmware helper does not merge stanzas. */
+		{
+			int sfd = open("/private/var/jb/Library/dpkg/status", O_RDWR, 0);
+			if (sfd >= 0) {
+				off_t end = lseek(sfd, 0, SEEK_END);
+				if (end >= 2) {
+					char tail[2] = { 0, 0 };
+					if (lseek(sfd, end - 2, SEEK_SET) >= 0 && read(sfd, tail, 2) == 2) {
+						if (tail[1] != '\n') {
+							(void)write(sfd, "\n\n", 2);
+						} else if (tail[0] != '\n') {
+							(void)write(sfd, "\n", 1);
+						}
+					}
+				}
+				close(sfd);
+			}
+		}
 		/*
 		 * The prefix's own user database. Its programs do not ask Darwin who a user is: they are
 		 * built against libiosexec, which carries an ie_getpwnam of its own and reads
@@ -1348,8 +1370,10 @@ mount_writable(void)
 				users = 1;
 			}
 		}
-		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
-		    users ? ", users resolvable" : "");
+		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s (Sileo: /Applications=%s, /jb=%s)\n",
+		    jb, to, dirs, entries, users ? ", users resolvable" : "",
+		    stat("/Applications/Sileo.app/Info.plist", &st) == 0 ? "yes" : "no",
+		    stat("/jb/Applications/Sileo.app/Info.plist", &st) == 0 ? "yes" : "no");
 		check(grafted, "graft the package manager's prefix onto the data volume");
 	}
 }

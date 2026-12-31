@@ -166,8 +166,9 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, freshenHoisted = 0, freshenSplit = 0, passSplits = 0, gmemDepthDrops = 0, nullTexDraws = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
+    const CommandQueue& queue() const { return queue_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
@@ -466,6 +467,7 @@ private:
         };
         std::vector<StaticGroup> statics;
         pm4::Stream copies;         // GMEM draws' constant-range CP_MEM_TO_MEM copies, emitted once before the tile loop
+        pm4::Stream preBlits;       // UBWC staging->compressed blits hoisted ahead of an open GMEM/dual pass without splitting it
         int lastStaticIdx = -1;
         uint64_t staticSet = 0;
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)

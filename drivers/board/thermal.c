@@ -29,8 +29,12 @@
  *   thermal=1          (the default) looking only: a "tl: h" line a look, the hottest reading logged every
  *                      ten seconds, nothing written
  *   thermal=2          held back as above
- *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950)
+ *   thermal=3          multi-stage CPU/GPU/DDR hysteresis (garnet SM7435) + GPU PLL scaling
+ *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950; mode 2)
  *   th_period_ms=N     how often it looks (default 1000)
+ *   th_dwell=N         consecutive cool looks before stepping down in mode 3 (default 2)
+ *   th_gpu=0           disable GPU PLL scaling in mode 3 / screen-off idle (default 1)
+ *   screen_idle=0      disable immediate CPU/GPU idle drop when screen turns off (default 1)
  *
  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
  * be), trip, clear, critical (root may change them while it runs: tuning without a new kernel; each 0 to 125.0 C,
@@ -70,6 +74,23 @@ extern bool hakios_cpu_measure_mhz(uint32_t *a55_mhz, uint32_t *a78_mhz, uint32_
 extern bool hakios_gpu_temp_tenths(int32_t out[2]);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+#if defined(__APPLE__)
+extern void hakios_cpufreq_screen_idle(bool idle) __attribute__((weak_import));
+extern void hakios_ddr_screen_idle(bool idle) __attribute__((weak_import));
+extern uint64_t hakios_adreno_last_submit_at(void) __attribute__((weak_import));
+extern uint32_t hakios_cpufreq_group_mhz(uint32_t domain) __attribute__((weak_import));
+extern bool hakios_adreno_set_core_mhz(uint32_t mhz) __attribute__((weak_import));
+extern uint32_t hakios_adreno_boot_mhz(void) __attribute__((weak_import));
+extern uint32_t hakios_backlight_power_state(void) __attribute__((weak_import));
+#else
+extern void hakios_cpufreq_screen_idle(bool idle);
+extern void hakios_ddr_screen_idle(bool idle) __attribute__((weak));
+extern uint64_t hakios_adreno_last_submit_at(void) __attribute__((weak));
+extern uint32_t hakios_cpufreq_group_mhz(uint32_t domain);
+extern bool hakios_adreno_set_core_mhz(uint32_t mhz);
+extern uint32_t hakios_adreno_boot_mhz(void);
+extern uint32_t hakios_backlight_power_state(void);
+#endif
 
 #define say hakios_say
 
@@ -100,6 +121,16 @@ static unsigned groups;                         /* how many groups of cores the 
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
 static volatile uint32_t step, most;
+static volatile uint32_t th_stage, th_gstage;     /* mode 3 CPU/DDR and GPU stages (0..TH_STAGE_MAX) */
+static uint32_t th_cool_looks, th_gcool_looks;
+static uint32_t th_dwell = 2;                   /* boot-arg th_dwell=N (1..20) */
+static uint32_t th_gpu_en = 1;                  /* boot-arg th_gpu=0 disables GPU PLL scaling */
+static uint32_t screen_idle_en = 1;             /* boot-arg screen_idle=0 disables screen-off idle */
+static volatile uint32_t screen_power = 1;      /* 0 OFF, 1 ON, 2 DIM */
+static uint32_t target_gpu_cap_mhz = 940;
+static uint32_t last_gpu_cap_mhz;
+static uint32_t stage_cap_row[TH_DOMAINS];
+static uint32_t screen_transitions;
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
@@ -262,6 +293,72 @@ read_table(unsigned d)
 	}
 }
 
+static uint32_t
+stage_row_for_pct(unsigned d, uint32_t pct)
+{
+	if (pct == 0 || d >= groups || epss[d] == 0) {
+		return floor_row[d];
+	}
+	if (pct >= 100) {
+		return top_row[d];
+	}
+	uint32_t top_khz = cpufreq_hw_khz(rd(epss[d] + cpufreq_hw_row(layout, top_row[d])));
+	uint32_t want_khz = (uint32_t)((uint64_t)top_khz * pct / 100u);
+	uint32_t pick = floor_row[d];
+
+	for (uint32_t r = floor_row[d]; r <= top_row[d]; r++) {
+		uint32_t khz = cpufreq_hw_khz(rd(epss[d] + cpufreq_hw_row(layout, r)));
+
+		if (khz <= want_khz) {
+			pick = r;
+		} else {
+			break;
+		}
+	}
+	return pick;
+}
+
+static void
+apply_stage_caps(uint32_t cstage, uint32_t gstage, bool scr_off)
+{
+	uint32_t max_gpu = (hakios_adreno_boot_mhz != NULL) ? hakios_adreno_boot_mhz() : 0;
+	uint32_t gpu_mhz = th_stage_gpu_mhz(gstage, max_gpu);
+	uint32_t bl_cap = th_stage_bl_cap(cstage > gstage ? cstage : gstage);
+
+	for (unsigned d = 0; d < TH_DOMAINS; d++) {
+		if (d < groups && epss[d] != 0) {
+			uint32_t row = stage_row_for_pct(d, th_stage_cpu_pct(d, cstage));
+
+			stage_cap_row[d] = row;
+			if (!scr_off && row != row_now[d]) {
+				wr(epss[d] + layout->perf_state, row);
+				row_now[d] = row;
+			}
+		} else if (d < groups && scmi) {
+			uint32_t span = top_row[d] > floor_row[d] ? top_row[d] - floor_row[d] : 0;
+			uint32_t drop = span * cstage / TH_STAGE_MAX;
+			uint32_t row = top_row[d] - drop;
+
+			stage_cap_row[d] = row;
+			if (!scr_off && row != row_now[d] && hakios_scmi_perf_set(d, row) == 0) {
+				row_now[d] = row;
+			}
+		}
+	}
+	target_gpu_cap_mhz = gpu_mhz;
+	if (th_gpu_en && !scr_off && hakios_adreno_set_core_mhz != NULL && gpu_mhz != last_gpu_cap_mhz) {
+		/* Always enforce downward thermal clamps immediately; when cooling, let GPU DVFS raise on demand. */
+		if (gpu_mhz < last_gpu_cap_mhz || last_gpu_cap_mhz == 0 || hakios_adreno_last_submit_at == NULL) {
+			if (hakios_adreno_set_core_mhz(gpu_mhz)) {
+				last_gpu_cap_mhz = gpu_mhz;
+			}
+		} else {
+			last_gpu_cap_mhz = gpu_mhz;
+		}
+	}
+	hakios_backlight_set_cap(bl_cap);
+}
+
 static void
 apply(uint32_t s)
 {
@@ -297,7 +394,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 
 		hottest = t;
 		tell_look(t, which);
-		if (mode >= 2) {
+		if (mode == 2) {
 			/*
 			 * applied at every look, not only when the step changes: apply() writes only the groups that are not
 			 * where the step puts them, so a level the firmware refused (an SCMI channel busy, a call that timed
@@ -311,12 +408,6 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				in_force = now;
 			}
 			next = th_next_step(step, most, t, &in_force);
-			/*
-			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
-			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
-			 * others' word for it gave the rows back, a step a look, to a phone that was held back because that one was
-			 * hot. Held more when another is hot, given back once every sensor that answers answers again.
-			 */
 			if (silent != 0 && next < step) {
 				if (!held_for_silence) {
 					say("thermal: %u sensor%s that answered before %s silent: held back %u of %u, nothing given back until "
@@ -328,7 +419,9 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				held_for_silence = false;
 			}
 			step = next;
-			apply(step);
+			if (screen_power != 0) {
+				apply(step);
+			}
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -336,34 +429,112 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				    step, most, rows_text(row_now, rows, sizeof(rows)));
 				said_step = step;
 			}
+		} else if (mode >= 3) {
+			/* Multi-stage CPU / GPU / DDR hysteresis with separate GPU thermal domain. */
+			int32_t cpu_t = last_cpu_hot != TH_NONE ? last_cpu_hot : t;
+			int32_t gpu_t = last_gpu_hot;
+			int32_t ddr_t = last_ddr_t;
+			uint32_t old_s = th_stage, old_gs = th_gstage;
+			uint32_t t_cpu = th_domain_target_stage(old_s, cpu_t, &th_garnet_cpu_thresh);
+			uint32_t t_ddr = th_domain_target_stage(old_s, ddr_t, &th_garnet_ddr_thresh);
+			uint32_t t_gpu = th_domain_target_stage(old_gs, gpu_t, &th_garnet_gpu_thresh);
+			uint32_t t_sys = t_cpu >= t_ddr ? t_cpu : t_ddr;
+			uint32_t reason = TH_REASON_COOL;
+			bool scr_off = (screen_power == 0);
+
+			/* Couple GPU stage to system stage: shared SoC/DDR heat warms the battery even when gpu sensor reads lower. */
+			if (t_sys > t_gpu) {
+				t_gpu = t_sys;
+			}
+			if (t != TH_NONE && t >= in_force.critical) {
+				t_sys = TH_STAGE_MAX;
+				t_gpu = TH_STAGE_MAX;
+				reason = TH_REASON_CRIT;
+			} else if (t_sys > old_s) {
+				reason = (t_ddr > t_cpu) ? TH_REASON_DDR : TH_REASON_CPU;
+			} else if (t_gpu > old_gs) {
+				reason = TH_REASON_GPU;
+			}
+			if (silent != 0) {
+				if (!held_for_silence) {
+					say("thermal: %u sensor%s silent: holding stage=%u/4 gstage=%u/4\n",
+					    silent, silent == 1 ? "" : "s", old_s, old_gs);
+				}
+				held_for_silence = true;
+			} else {
+				held_for_silence = false;
+			}
+			uint32_t next_s = th_stage_advance(old_s, t_sys, &th_cool_looks, th_dwell, silent != 0);
+			uint32_t next_gs = th_stage_advance(old_gs, t_gpu, &th_gcool_looks, th_dwell, silent != 0);
+
+			th_stage = next_s;
+			th_gstage = next_gs;
+			/* Mirror stage onto legacy hw.thermal.step for existing tools/scripts. */
+			step = most > 0 ? (next_s * most / TH_STAGE_MAX) : 0;
+			apply_stage_caps(next_s, next_gs, scr_off);
+			if (next_s != old_s || next_gs != old_gs) {
+				char dc[16], dg[16], dd[16];
+				const char *dir = (next_s > old_s || next_gs > old_gs) ? "UP" :
+				    (next_s == 0 && next_gs == 0) ? "CLEAR" : "DOWN";
+				uint32_t a55_lim = (groups > 0 && epss[0] != 0) ? row_mhz(0, stage_cap_row[0]) : 0;
+				uint32_t a78_lim = (groups > 1 && epss[1] != 0) ? row_mhz(1, stage_cap_row[1]) : 0;
+
+				if (next_s != old_s && next_s < old_s) {
+					reason = TH_REASON_COOL;
+				} else if (next_gs != old_gs && next_gs < old_gs && reason != TH_REASON_CPU && reason != TH_REASON_DDR) {
+					reason = TH_REASON_COOL;
+				}
+				say("thermal: stage %s %u->%u gstage %u->%u (cpu=%sC gpu=%sC ddr=%sC) "
+				    "limit a55=%uMHz a78=%uMHz gpu=%uMHz bl=%u reason=%s%s\n",
+				    dir, old_s, next_s, old_gs, next_gs,
+				    cpu_t != TH_NONE ? tenths_text(cpu_t, dc, sizeof(dc)) : "-",
+				    gpu_t != TH_NONE ? tenths_text(gpu_t, dg, sizeof(dg)) : "-",
+				    ddr_t != TH_NONE ? tenths_text(ddr_t, dd, sizeof(dd)) : "-",
+				    a55_lim, a78_lim, target_gpu_cap_mhz,
+				    th_stage_bl_cap(next_s > next_gs ? next_s : next_gs),
+				    th_stage_reason_name(reason),
+				    scr_off ? " scr=OFF" : "");
+				said_step = step;
+			}
 		}
 		if (looks++ % 10 == 0) {
 			char deg_hot[16], deg_cpu[16], deg_gpu[16], deg_ddr[16];
 			uint32_t a55_mhz = 0, a78_mhz = 0;
+			const char *scr_s = screen_power == 0 ? "OFF" : (screen_power == 2 ? "DIM" : "ON");
 
 			/* Measure actual 3D core + CPU cluster clocks once per 10 s (~2 ms brief window each). */
 			last_gpu_mhz = hakios_adreno_core_mhz_brief();
 			if (hakios_cpu_measure_mhz(&a55_mhz, &a78_mhz, NULL)) {
-				say("thermal: hottest sensor %s C%s [cpu=%sC gpu=%sC ddr=%sC gpu_mhz=%u a55_mhz=%u a78_mhz=%u]\n",
+				say("thermal: hottest sensor %s C%s [cpu=%sC gpu=%sC ddr=%sC gpu_mhz=%u a55_mhz=%u a78_mhz=%u stage=%u/4 gstage=%u/4 scr=%s]\n",
 				    tenths_text(t, deg_hot, sizeof(deg_hot)),
 				    mode >= 2 ? "" : " (thermal=1: looking only)",
 				    last_cpu_hot != TH_NONE ? tenths_text(last_cpu_hot, deg_cpu, sizeof(deg_cpu)) : "-",
 				    last_gpu_hot != TH_NONE ? tenths_text(last_gpu_hot, deg_gpu, sizeof(deg_gpu)) : "-",
 				    last_ddr_t != TH_NONE ? tenths_text(last_ddr_t, deg_ddr, sizeof(deg_ddr)) : "-",
-				    last_gpu_mhz, a55_mhz, a78_mhz);
+				    last_gpu_mhz, a55_mhz, a78_mhz, th_stage, th_gstage, scr_s);
 			} else {
-				say("thermal: hottest sensor %s C%s [cpu=%sC gpu=%sC ddr=%sC gpu_mhz=%u]\n",
+				say("thermal: hottest sensor %s C%s [cpu=%sC gpu=%sC ddr=%sC gpu_mhz=%u stage=%u/4 gstage=%u/4 scr=%s]\n",
 				    tenths_text(t, deg_hot, sizeof(deg_hot)),
 				    mode >= 2 ? "" : " (thermal=1: looking only)",
 				    last_cpu_hot != TH_NONE ? tenths_text(last_cpu_hot, deg_cpu, sizeof(deg_cpu)) : "-",
 				    last_gpu_hot != TH_NONE ? tenths_text(last_gpu_hot, deg_gpu, sizeof(deg_gpu)) : "-",
 				    last_ddr_t != TH_NONE ? tenths_text(last_ddr_t, deg_ddr, sizeof(deg_ddr)) : "-",
-				    last_gpu_mhz);
+				    last_gpu_mhz, th_stage, th_gstage, scr_s);
 			}
 		}
 		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
 	}
+}
+
+uint32_t hakios_thermal_gpu_cap_mhz(void);
+uint32_t
+hakios_thermal_gpu_cap_mhz(void)
+{
+	if (screen_power == 0) {
+		return 295u;
+	}
+	return target_gpu_cap_mhz;
 }
 
 /* how far the processors are held back now, 0 to `*of` (for the GPU's driver, should it want to follow) */
@@ -376,12 +547,75 @@ hakios_thermal_step(uint32_t *of)
 	return step;
 }
 
-/* Ceiling row for cpufreq's load governor when thermal=2 is active (UINT32_MAX: uncapped). */
+/*
+ * Direct screen-off/on hook from hw.backlight.power (drivers/board/backlight.c): zero polling.
+ * 0 = OFF (immediate safe idle CPU/GPU), 1 = ON (immediate boost restore), 2 = DIM.
+ */
+void hakios_thermal_screen_state(uint32_t pwr);
+void
+hakios_thermal_screen_state(uint32_t pwr)
+{
+	uint64_t t0, t1, ns = 0;
+	uint32_t a55 = 0, a78 = 0, gpu_mhz = 0;
+
+	screen_power = pwr > 2 ? 1 : pwr;
+	screen_transitions++;
+	if (!screen_idle_en || mode < 2) {
+		return;
+	}
+	t0 = mach_absolute_time();
+	if (screen_power == 0) {
+		if (hakios_cpufreq_screen_idle != NULL) {
+			hakios_cpufreq_screen_idle(true);
+		}
+		if (hakios_ddr_screen_idle != NULL) {
+			hakios_ddr_screen_idle(true);
+		}
+		if (th_gpu_en && hakios_adreno_set_core_mhz != NULL) {
+			if (hakios_adreno_set_core_mhz(295u)) {
+				last_gpu_cap_mhz = 295u;
+			}
+			gpu_mhz = 295u;
+		}
+	} else if (screen_power == 1) {
+		uint32_t max_gpu = (hakios_adreno_boot_mhz != NULL) ? hakios_adreno_boot_mhz() : 940u;
+		uint32_t want_gpu = mode >= 3 ? th_stage_gpu_mhz(th_gstage, max_gpu) : max_gpu;
+
+		if (hakios_ddr_screen_idle != NULL) {
+			hakios_ddr_screen_idle(false);
+		}
+		if (hakios_cpufreq_screen_idle != NULL) {
+			hakios_cpufreq_screen_idle(false);
+		}
+		if (th_gpu_en && hakios_adreno_set_core_mhz != NULL && want_gpu != 0) {
+			if (hakios_adreno_set_core_mhz(want_gpu)) {
+				last_gpu_cap_mhz = want_gpu;
+			}
+			gpu_mhz = want_gpu;
+		}
+	}
+	t1 = mach_absolute_time();
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	if (hakios_cpufreq_group_mhz != NULL) {
+		a55 = hakios_cpufreq_group_mhz(0);
+		a78 = hakios_cpufreq_group_mhz(1);
+	}
+	say("screen: %s -> %s (a55=%uMHz a78=%uMHz gpu=%uMHz stage=%u/4 gstage=%u/4, took %lluus)\n",
+	    screen_power == 0 ? "OFF" : (screen_power == 2 ? "DIM" : "ON"),
+	    screen_power == 0 ? "idle" : (screen_power == 2 ? "hold" : "boost"),
+	    a55, a78, gpu_mhz, th_stage, th_gstage, ns / 1000ull);
+	thread_wakeup(&poke);
+}
+
+/* Ceiling row for cpufreq's load governor when thermal=2/3 is active (UINT32_MAX: uncapped). */
 uint32_t
 hakios_thermal_row_cap(uint32_t domain)
 {
 	if (mode < 2 || domain >= TH_DOMAINS || epss[domain] == 0) {
 		return UINT32_MAX;
+	}
+	if (mode >= 3) {
+		return __atomic_load_n(&stage_cap_row[domain], __ATOMIC_RELAXED);
 	}
 	return __atomic_load_n(&row_now[domain], __ATOMIC_RELAXED);
 }
@@ -405,6 +639,14 @@ SYSCTL_UINT(_hw_thermal, OID_AUTO, step, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATI
     "how far held back");
 SYSCTL_UINT(_hw_thermal, OID_AUTO, most, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &most), 0,
     "how far it can be held back");
+SYSCTL_UINT(_hw_thermal, OID_AUTO, stage, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &th_stage), 0,
+    "multi-stage CPU/DDR thermal level (0..4)");
+SYSCTL_UINT(_hw_thermal, OID_AUTO, gstage, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &th_gstage), 0,
+    "multi-stage GPU thermal level (0..4)");
+SYSCTL_UINT(_hw_thermal, OID_AUTO, screen, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &screen_power), 0,
+    "panel power state (0 off, 1 on, 2 dim)");
+SYSCTL_UINT(_hw_thermal, OID_AUTO, screen_events, CTLFLAG_RD | CTLFLAG_LOCKED, &screen_transitions, 0,
+    "count of screen power transitions seen");
 /* a threshold root sets: 0 to TH_THRESHOLD_MOST, or refused (EINVAL) and left as it was */
 static int
 sysctl_threshold SYSCTL_HANDLER_ARGS
@@ -475,6 +717,19 @@ hakios_thermal_init(void)
 	if (PE_parse_boot_argn("th_period_ms", &value, sizeof(value)) && value >= 100 && value <= 10000) {
 		period_ms = (uint32_t)value;
 	}
+	if (PE_parse_boot_argn("th_dwell", &value, sizeof(value)) && value >= 1 && value <= 20) {
+		th_dwell = (uint32_t)value;
+	}
+	if (PE_parse_boot_argn("th_gpu", &value, sizeof(value))) {
+		th_gpu_en = value != 0;
+	}
+	if (PE_parse_boot_argn("screen_idle", &value, sizeof(value))) {
+		screen_idle_en = value != 0;
+	}
+	th_stage = th_gstage = 0;
+	th_cool_looks = th_gcool_looks = 0;
+	last_gpu_cap_mhz = 0;
+	screen_power = (hakios_backlight_power_state != NULL) ? hakios_backlight_power_state() : 1u;
 	if (policy.clear < 0 || policy.clear >= policy.trip || policy.trip >= policy.critical || policy.critical > TH_THRESHOLD_MOST) {
 		say("thermal: 0 <= th_clear < th_trip < th_critical <= %d does not hold (%d, %d, %d): the defaults\n",
 		    TH_THRESHOLD_MOST, policy.clear, policy.trip, policy.critical);
@@ -497,6 +752,7 @@ hakios_thermal_init(void)
 	for (unsigned d = 0; d < groups && !scmi && this_board->cpufreq.epss != 0; d++) {
 		epss[d] = ml_io_map(cpufreq_hw_domain(this_board, d), cpufreq_hw_map_size(this_board));
 		read_table(d);
+		stage_cap_row[d] = top_row[d];
 		if ((rd(epss[d] + layout->enable) & 1) == 0) {
 			/* (as board/cpufreq.c leaves it, and Linux: looked at; its floor its row, so that row is never written) */
 			say("thermal: group %u: the hardware is not in charge of its clock: looked at, never held back\n", d);
@@ -509,10 +765,24 @@ hakios_thermal_init(void)
 	{
 		char tops[48], floors[48];
 
-		say("thermal: %s: trip %d.%d C, clear %d.%d C, critical %d.%d C; the groups at rows %s, floors %s%s\n",
-		    this_board->name, policy.trip / 10, policy.trip % 10, policy.clear / 10, policy.clear % 10,
-		    policy.critical / 10, policy.critical % 10, rows_text(top_row, tops, sizeof(tops)),
-		    rows_text(floor_row, floors, sizeof(floors)), mode >= 2 ? "" : " (thermal=1: looking only)");
+		if (mode >= 3) {
+			say("thermal: %s: mode=%u cpu=%d/%d/%d/%d ddr=%d/%d/%d/%d gpu=%d/%d/%d/%d critical=%d.%d C; dwell=%u th_gpu=%u screen_idle=%u; the groups at rows %s, floors %s\n",
+			    this_board->name, mode,
+			    th_garnet_cpu_thresh.trip[0] / 10, th_garnet_cpu_thresh.trip[1] / 10,
+			    th_garnet_cpu_thresh.trip[2] / 10, th_garnet_cpu_thresh.trip[3] / 10,
+			    th_garnet_ddr_thresh.trip[0] / 10, th_garnet_ddr_thresh.trip[1] / 10,
+			    th_garnet_ddr_thresh.trip[2] / 10, th_garnet_ddr_thresh.trip[3] / 10,
+			    th_garnet_gpu_thresh.trip[0] / 10, th_garnet_gpu_thresh.trip[1] / 10,
+			    th_garnet_gpu_thresh.trip[2] / 10, th_garnet_gpu_thresh.trip[3] / 10,
+			    policy.critical / 10, policy.critical % 10, th_dwell, th_gpu_en, screen_idle_en,
+			    rows_text(top_row, tops, sizeof(tops)), rows_text(floor_row, floors, sizeof(floors)));
+		} else {
+			say("thermal: %s: mode=%u trip %d.%d C, clear %d.%d C, critical %d.%d C; dwell=%u th_gpu=%u screen_idle=%u; the groups at rows %s, floors %s%s\n",
+			    this_board->name, mode, policy.trip / 10, policy.trip % 10, policy.clear / 10, policy.clear % 10,
+			    policy.critical / 10, policy.critical % 10, th_dwell, th_gpu_en, screen_idle_en,
+			    rows_text(top_row, tops, sizeof(tops)), rows_text(floor_row, floors, sizeof(floors)),
+			    mode >= 2 ? "" : " (thermal=1: looking only)");
+		}
 	}
 	if (kernel_thread_start(th_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "thermal");

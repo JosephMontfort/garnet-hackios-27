@@ -451,7 +451,7 @@ memset_s(void *to, size_t room, int value, size_t length)
 
 struct kev_msg fake_last_event;
 unsigned fake_events;
-uint8_t fake_last_event_data[512];
+uint8_t fake_last_event_data[1024];
 uint32_t fake_last_event_length, fake_event_codes[16];
 
 int

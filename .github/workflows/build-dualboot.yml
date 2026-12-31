@@ -1,10 +1,10 @@
-name: Build HackiOS Garnet Dual-Boot (iOS 27.2)
+name: Build HackiOS Garnet Dual-Boot
 
 on:
   workflow_dispatch:
     inputs:
       release_type:
-        description: 'Release channel (release = v1/v2/..., prerelease = pre-1/pre-2/...)'
+        description: 'Release channel (release = v2.0 full release, prerelease = pre-N)'
         type: choice
         required: true
         default: 'release'
@@ -12,119 +12,95 @@ on:
           - release
           - prerelease
       rebuild_root:
-        description: 'Rebuild root26-darwin.apfs (auto = rebuild only on rootfs/userland/firmware changes)'
-        type: choice
+        description: 'Rebuild root26-darwin.apfs and DeviceTree.bin for iOS 27.3.1 (24C101)'
+        type: boolean
         required: false
-        default: 'auto'
-        options:
-          - auto
-          - 'true'
-          - 'false'
+        default: true
       notes:
-        description: 'Release notes body (shown verbatim on the GitHub Release)'
+        description: 'Release notes body (leave blank for default v2.0 notes)'
         type: string
         required: false
-        default: 'Initial build'
+        default: ''
+      runner:
+        description: 'GitHub Actions runner'
+        type: choice
+        required: false
+        default: 'avrea-ubuntu-24.04-4-vcpu'
+        options:
+          - avrea-ubuntu-24.04-4-vcpu
+          - bp-ubuntu-latest-x64-4x
 
 permissions:
   contents: write
 
-env:
-  IPSW_URL: 'https://updates.cdn-apple.com/2026FallFCS/22a2de9b-5ef9-44b7-9ace-62f861167fd8/iPhone12,1_27.2_24B119_Restore.ipsw'
-  IPSW_BUILD: '24B119'
-  MODULE_VERSION: 'v1.0'
-
 jobs:
   build:
-    name: Build Garnet Dual-Boot Module & Release
-    runs-on: bp-ubuntu-latest-x64-4x
-    timeout-minutes: 90
+    name: Build HackiOS Garnet v2.0 (iOS 27.3.1 / 24C101)
+    runs-on: ${{ inputs.runner || 'avrea-ubuntu-24.04-4-vcpu' }}
+    timeout-minutes: 120
+    env:
+      IPSW_URL: 'https://updates.cdn-apple.com/2026FallFCS/74b43a75-663b-44cc-824d-f98cb5b36867/iPhone12,1_27.3.1_24C101_Restore.ipsw'
+      IPSW_VERSION: '27.3.1'
+      IPSW_BUILD: '24C101'
+      IPSW_MODEL: 'iPhone12,1'
+      IPSW_DEVICE_CLASS: 'n104ap'
+      ROOT_ASSET: 'root26-darwin-24C101-n104ap.apfs'
+      DT_ASSET: 'DeviceTree-24C101-n104ap.bin'
+      REBUILD_ROOT: ${{ inputs.rebuild_root }}
+      MODULE_VERSION: 'v2.0'
+      DEFAULT_NOTES: 'HackiOS Garnet v2.0 — iOS 27.3.1 (24C101, iPhone12,1 / n104ap, plain arm64e). See CHANGELOG.md for full highlights and known issues.'
 
     steps:
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift \
             /opt/hostedtoolcache /usr/local/share/powershell /usr/local/share/chromium \
-            /usr/local/lib/node_modules /var/lib/docker /usr/share/doc /usr/share/man \
-            /usr/lib/jvm /usr/local/share/boost /opt/az || true
+            /usr/lib/jvm /usr/local/share/boost /opt/az /usr/local/lib/node_modules \
+            /var/lib/docker /usr/share/doc /usr/share/man || true
           sudo apt-get clean || true
           df -h
 
-      - name: Checkout monorepo
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Restore cached root26-darwin.apfs (when rebuild_root=false)
+        id: root-cache-restore
+        if: inputs.rebuild_root == false
+        uses: actions/cache/restore@v4
+        with:
+          path: ../root26-cache
+          key: root26-24C101-n104ap-${{ hashFiles('darwin/userland/**', 'components/apple-id/**', 'tools/build-anisette-deps.sh') }}
+          restore-keys: |
+            root26-24C101-n104ap-
+
       - name: Determine whether root26-darwin.apfs needs rebuilding
         id: root-plan
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBUILD_INPUT: ${{ github.event.inputs.rebuild_root || 'auto' }}
         run: |
           set -euo pipefail
-          PREV_TAG=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            -q '.[] | select((.draft | not) and ((.assets | map(.name)) | (index("root26-darwin.apfs") != null and index("DeviceTree.bin") != null))) | "\(.published_at) \(.tag_name)"' \
-            2>/dev/null | sort | tail -n 1 | awk '{print $2}' || true)
-          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
-
-          if [ "$REBUILD_INPUT" = "true" ]; then
-            echo "Forced root26-darwin.apfs rebuild (rebuild_root=true)"
+          CACHE_DIR="$GITHUB_WORKSPACE/../root26-cache"
+          if [ "$REBUILD_ROOT" = "true" ]; then
+            echo "Forced ${ROOT_ASSET} rebuild for iOS ${IPSW_VERSION} (${IPSW_BUILD})"
             echo "need_root=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [ "$REBUILD_INPUT" = "false" ]; then
-            if [ -z "$PREV_TAG" ]; then
-              echo "ERROR: rebuild_root=false requested, but no Release in ${GITHUB_REPOSITORY} has root26-darwin.apfs + DeviceTree.bin." >&2
-              exit 1
-            fi
-            echo "Reusing root26-darwin.apfs from ${PREV_TAG} (rebuild_root=false)"
+          if [ -s "$CACHE_DIR/root26-darwin.apfs" ] && [ -s "$CACHE_DIR/DeviceTree.bin" ]; then
+            echo "Reusing cached root26-darwin.apfs + DeviceTree.bin from actions/cache (rebuild_root=false)"
             echo "need_root=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [ -z "$PREV_TAG" ]; then
-            echo "No previous root26-darwin.apfs Release found in ${GITHUB_REPOSITORY}; rebuilding."
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          BASE=""
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            BASE="${{ github.event.before }}"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="HEAD~1"
-          fi
-
-          if [ -z "$BASE" ]; then
-            echo "No base commit available for diff; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          CHANGED=$(git diff --name-only "$BASE" HEAD -- \
-            'components/metal/' \
-            'userland/' \
-            'darwin/userland/' \
-            'darwin/tools/' \
-            'firmware/garnet/' \
-            'arch/arm64/tools/pacstrip.c' \
-            'build.config.darwin27' || true)
-
-          if [ -n "$CHANGED" ]; then
-            echo "Rootfs/userland inputs changed since ${BASE}:"
-            echo "$CHANGED"
-            echo "need_root=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No rootfs/userland changes since ${BASE}; reusing ${PREV_TAG}."
-            echo "need_root=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "::error::No cached root26-darwin.apfs + DeviceTree.bin found for ${IPSW_BUILD}. Re-run with rebuild_root=true."
+          exit 1
 
       - name: Install system build dependencies
         env:
           NEED_ROOT: ${{ steps.root-plan.outputs.need_root }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           SUDO=""
           if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
             SUDO="sudo"
@@ -136,7 +112,7 @@ jobs:
             zlib1g-dev libssl-dev uuid-dev libtinfo6
           )
           if [ "$NEED_ROOT" = "true" ]; then
-            PKGS+=(meson ninja-build liblzfse1 libarchive-tools libplist-dev pkg-config)
+            PKGS+=(cmake meson ninja-build zstd liblzfse1 libarchive-tools libplist-dev pkg-config)
           fi
           for attempt in 1 2 3; do
             if $SUDO timeout 240 apt-get update -q &&
@@ -148,6 +124,14 @@ jobs:
           done
           $SUDO rm -rf /var/lib/apt/lists/* || true
           $SUDO ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 || true
+          $SUDO ln -sf /usr/bin/clang-20 /usr/bin/clang
+          $SUDO ln -sf /usr/bin/clang++-20 /usr/bin/clang++
+          $SUDO ln -sf /usr/bin/llvm-ar-20 /usr/local/bin/llvm-ar
+          $SUDO ln -sf /usr/bin/llvm-as-20 /usr/local/bin/llvm-as
+          $SUDO ln -sf /usr/bin/llvm-nm-20 /usr/local/bin/llvm-nm
+          $SUDO ln -sf /usr/bin/llvm-ranlib-20 /usr/local/bin/llvm-ranlib
+          $SUDO ln -sf /usr/bin/llvm-size-20 /usr/local/bin/llvm-size
+          $SUDO ln -sf /usr/bin/llvm-strip-20 /usr/local/bin/llvm-strip
 
           if [ "$NEED_ROOT" = "true" ]; then
             curl -fsSL https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz | $SUDO tar -xJ -C /usr/local/bin 7zz
@@ -161,18 +145,13 @@ jobs:
             make -C /tmp/ldid -j"$(nproc)"
             $SUDO make -C /tmp/ldid install PREFIX=/usr/local
             rm -rf /tmp/ldid
-            $SUDO ln -sf /usr/bin/clang-20 /usr/bin/clang
-            $SUDO ln -sf /usr/bin/clang++-20 /usr/bin/clang++
-            $SUDO ln -sf /usr/bin/llvm-ar-20 /usr/local/bin/llvm-ar
-            $SUDO ln -sf /usr/bin/llvm-as-20 /usr/local/bin/llvm-as
-            $SUDO ln -sf /usr/bin/llvm-ranlib-20 /usr/local/bin/llvm-ranlib
-            $SUDO ln -sf /usr/bin/llvm-strip-20 /usr/local/bin/llvm-strip
           fi
 
       - name: Install Theos cctools ld64 & iPhoneOS16.5.sdk
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TMP_WORK="${RUNNER_TEMP:-/tmp}"
           mkdir -p "$HOME/theos/toolchain" "$TMP_WORK"
           downloaded=false
@@ -208,12 +187,14 @@ jobs:
 
       - name: Verify Garnet board configuration (in-repo)
         run: |
+          set -euo pipefail
           python3 tools/boards.py check
           python3 tools/boards.py list
           python3 tools/boards.py gen
 
       - name: Build freestanding UEFI loader (Garnet PAYLOAD_BASE=0xF4000000)
         run: |
+          set -euo pipefail
           LOADER_CFLAGS="-DPAYLOAD_BASE=0xF4000000ULL" bash arch/arm64/boot/build.sh
           test -f arch/arm64/boot/loader.efi
           ls -lh arch/arm64/boot/loader.efi
@@ -223,6 +204,7 @@ jobs:
           TOOLCHAIN: cctools
           XNU_CLANG_DIR: /usr/lib/llvm-20/bin
         run: |
+          set -euo pipefail
           bash kernel/build.sh -j"$(nproc)"
           K="../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           test -f "$K"
@@ -234,7 +216,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ../darwin27-meta
-          key: root-meta-${{ env.IPSW_BUILD }}-v1
+          key: root-meta-24C101-n104ap-v1
 
       - name: Prepare darwin27 root metadata (cache restore or IPSW extract)
         if: steps.root-plan.outputs.need_root == 'true'
@@ -251,21 +233,44 @@ jobs:
             exit 0
           fi
 
+          HAS_SKIP_CRYPTEX=0
+          if grep -q 'SKIP_CRYPTEX' darwin/tools/unpack.sh; then
+            HAS_SKIP_CRYPTEX=1
+          fi
+
           # Remove XNU build objects no longer needed before downloading IPSW
           rm -rf "$GITHUB_WORKSPACE/../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/"*.o || true
           mkdir -p "$WORK/ipsw-parts"
           IPSW_FILE="$GITHUB_WORKSPACE/../ios27.ipsw"
           curl -L --fail --retry 3 -o "$IPSW_FILE" "$IPSW_URL"
           unzip -o -q "$IPSW_FILE" BuildManifest.plist -d "$WORK/ipsw-parts"
-          python3 - "$WORK/ipsw-parts/BuildManifest.plist" <<'PY' | xargs -r unzip -o -q -j "$IPSW_FILE" -d "$WORK/ipsw-parts"
+          python3 - "$WORK/ipsw-parts/BuildManifest.plist" "$IPSW_DEVICE_CLASS" "$HAS_SKIP_CRYPTEX" <<'PY' | tee "$WORK/ipsw-parts/.selected" | xargs -r unzip -o -q -j "$IPSW_FILE" -d "$WORK/ipsw-parts"
           import plistlib, sys
-          identity = plistlib.load(open(sys.argv[1], 'rb'))['BuildIdentities'][0]['Manifest']
-          for key in ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'DeviceTree'):
+          bm = plistlib.load(open(sys.argv[1], 'rb'))
+          want_cls = sys.argv[2].lower()
+          skip_cryptex = sys.argv[3] == '1'
+          picked = None
+          for bi in bm['BuildIdentities']:
+              info = bi.get('Info', {})
+              if str(info.get('DeviceClass', '')).lower() == want_cls and 'Customer Erase Install' in str(info.get('Variant', '')):
+                  picked = bi
+                  break
+          if picked is None:
+              sys.exit(f"ERROR: DeviceClass {want_cls} (Customer Erase Install) not found in BuildManifest.plist")
+          identity = picked['Manifest']
+          keys = ('OS', 'DeviceTree') if skip_cryptex else ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'DeviceTree')
+          for key in keys:
               if key in identity:
                   print(identity[key]['Info']['Path'])
           PY
+          echo "Selected IPSW members for ${IPSW_MODEL} (${IPSW_DEVICE_CLASS}):"
+          cat "$WORK/ipsw-parts/.selected"
           rm -f "$IPSW_FILE"
-          bash darwin/tools/unpack.sh "$WORK/ipsw-parts" "$WORK"
+          if [ "$HAS_SKIP_CRYPTEX" = "1" ]; then
+            SKIP_CRYPTEX=1 DEVICE_CLASS="$IPSW_DEVICE_CLASS" bash darwin/tools/unpack.sh "$WORK/ipsw-parts" "$WORK"
+          else
+            bash darwin/tools/unpack.sh "$WORK/ipsw-parts" "$WORK"
+          fi
           rm -rf "$WORK/ipsw-parts"
 
           rm -rf "$META"
@@ -300,6 +305,9 @@ jobs:
         env:
           HAKIOS_WIFI_NETWORK: ${{ secrets.HAKIOS_WIFI_NETWORK }}
           XNU_CLANG_DIR: /usr/lib/llvm-20/bin
+          STOREFRONT: "1"
+          SIGNIN: "1"
+          ZERO_MAC_FAIRPLAY: "1"
         run: |
           set -euo pipefail
           SHARE=1
@@ -325,22 +333,28 @@ jobs:
           # Remove secret immediately after packing root26-darwin.apfs
           rm -f firmware/garnet/fw/network
 
-          mkdir -p dist/userland
+          mkdir -p dist/userland "$GITHUB_WORKSPACE/../root26-cache"
           cp "$DARWIN_FW/root26-darwin.apfs" dist/userland/root26-darwin.apfs
           cp "$DARWIN_FW/DeviceTree.bin" dist/userland/DeviceTree.bin
+          cp "$DARWIN_FW/root26-darwin.apfs" "$GITHUB_WORKSPACE/../root26-cache/root26-darwin.apfs"
+          cp "$DARWIN_FW/DeviceTree.bin" "$GITHUB_WORKSPACE/../root26-cache/DeviceTree.bin"
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
 
-      - name: Reuse root26-darwin.apfs from previous Release in this repo
+      - name: Save root26-darwin.apfs to actions/cache (no extra Release assets)
+        if: steps.root-plan.outputs.need_root == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ../root26-cache
+          key: root26-24C101-n104ap-${{ hashFiles('darwin/userland/**', 'components/apple-id/**', 'tools/build-anisette-deps.sh') }}-${{ github.run_id }}
+
+      - name: Reuse cached root26-darwin.apfs
         if: steps.root-plan.outputs.need_root != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREV_TAG: ${{ steps.root-plan.outputs.prev_tag }}
         run: |
           set -euo pipefail
+          CACHE_DIR="$GITHUB_WORKSPACE/../root26-cache"
           mkdir -p dist/userland
-          echo "Downloading root26-darwin.apfs + DeviceTree.bin from ${GITHUB_REPOSITORY}@${PREV_TAG}"
-          gh release download "$PREV_TAG" -R "$GITHUB_REPOSITORY" \
-            -p "root26-darwin.apfs" -p "DeviceTree.bin" --dir dist/userland --clobber
+          cp -f "$CACHE_DIR/root26-darwin.apfs" dist/userland/root26-darwin.apfs
+          cp -f "$CACHE_DIR/DeviceTree.bin" dist/userland/DeviceTree.bin
           test -s dist/userland/root26-darwin.apfs
           test -s dist/userland/DeviceTree.bin
           ls -lh dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin
@@ -348,7 +362,7 @@ jobs:
       - name: Pack garnet-ios27-dualboot.img and KernelSU module zip
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TYPE_IN: ${{ github.event.inputs.release_type || 'release' }}
+          RELEASE_TYPE_IN: ${{ inputs.release_type || 'release' }}
         run: |
           set -euo pipefail
           mkdir -p dist/xnuloader dist/prebuilt dist/userland
@@ -362,8 +376,9 @@ jobs:
 
           python3 dist/xnuloader/mkidentity.py --blob dist/userland/identity.blob dist/userland/DeviceTree.bin
           test -s dist/userland/identity.blob
+          python3 dist/xnuloader/mkidentity.py dist/userland/DeviceTree.bin | grep -E "IDENTITY_PLATFORM_NAME|IDENTITY_SCREEN_" || true
 
-          DUALBOOT_CMDLINE="bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2 metal_arcturus=1"
+          DUALBOOT_CMDLINE="adreno_hwcg=1 adreno_speed=8 adsp=1 backlight=2 battery=1 bootcpu=7 bt=2 buttons=1 cam=5 cpufreq=1 cpufreq_gov_boot=1 cpus=8 crash_log=1 ddr=2 fb_hz=60 fb_icon_crc=0 fb_splash_zc=1 gpu=1 gpu_recover=1 haptic=5 haptic_fifo=1 ims=1 island=2556 launchd_unsecure_cache=1 mem_banks=2 membench=1 metal=1 metal_all=1 metal_ccu_assert=1 metal_diag=10 metal_fps=1 metal_gmem=1 metal_gmem_binning=1 metal_procs=cameracaptured metal_spike_ms=18 metal_tile_wfi=0 metal_ubwc=1 mic=4 mic_adc_gain=0 mic_din1=0 mic_hpf=2 mic_vol=72 modem=1 modem_diag_mmio=1 modem_dump=1 modem_glink_wait=10 modem_keep_rails=0 modem_rproc_bw=1 modem_v6=1 modem_xo=0 rd=md0 sb_pages=0 sound=4 sound_below=0 speaker_probe=2 thermal=3 torch=3 touchscreen=1 ufs=2 var_store_keychain=1 wallpaper_freeze=1 wifi=1 metal_arcturus=1"
           CMDLINE="$DUALBOOT_CMDLINE" bash "$PWD/dist/mkdualboot.sh" "$PWD/dist" "$PWD/dist/garnet-ios27-dualboot.img"
           test -s dist/garnet-ios27-dualboot.img
 
@@ -403,38 +418,51 @@ jobs:
           print("Verified cmdline:", cmdline)
           PY
 
-          # Compute sequential release tag/title/zip name before packing so asset filename matches tag.
-          RELEASE_TYPE="${RELEASE_TYPE_IN:-prerelease}"
+          RELEASE_TYPE="${RELEASE_TYPE_IN:-release}"
           if [ "$RELEASE_TYPE" != "release" ] && [ "$RELEASE_TYPE" != "prerelease" ]; then
-            RELEASE_TYPE="prerelease"
+            RELEASE_TYPE="release"
           fi
           EXISTING_TAGS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" -q '.[].tag_name' 2>/dev/null || true)
           ZIP_VER=$(sed -n 's/^version=//p' dualboot-module/module.prop | head -n 1 | tr -d '[:space:]')
           [ -n "$ZIP_VER" ] || ZIP_VER="$MODULE_VERSION"
 
           if [ "$RELEASE_TYPE" = "release" ]; then
-            LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^v[0-9]+$/ { v=substr($0, 2)+0; if (v > m) m=v } END { print m+0 }')
-            NEXT_N=$((LAST_N + 1))
-            REL_TAG="v${NEXT_N}"
-            REL_TITLE="HackiOS Garnet v${NEXT_N}"
-            ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-v${NEXT_N}.zip"
+            if ! printf '%s\n' "$EXISTING_TAGS" | grep -qx "$ZIP_VER"; then
+              REL_TAG="${ZIP_VER}"
+              REL_TITLE="${ZIP_VER}"
+              ZIP_NAME="HackiOS-Garnet-${ZIP_VER}.zip"
+            else
+              LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^v[0-9]+$/ { sub(/^v/, ""); v=$0+0; if (v > m) m=v } END { print m+0 }')
+              NEXT_N=$((LAST_N + 1))
+              [ "$NEXT_N" -lt 3 ] && NEXT_N=3
+              REL_TAG="v${NEXT_N}.0"
+              REL_TITLE="${REL_TAG}"
+              ZIP_NAME="HackiOS-Garnet-${REL_TAG}.zip"
+            fi
           else
-            LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^pre-[0-9]+$/ { v=substr($0, 5)+0; if (v > m) m=v } END { print m+0 }')
+            LAST_N=$(printf '%s\n' "$EXISTING_TAGS" | awk '/^pre-[0-9]+$/ { sub(/^pre-/, ""); v=$0+0; if (v > m) m=v } END { print m+0 }')
             NEXT_N=$((LAST_N + 1))
             REL_TAG="pre-${NEXT_N}"
-            REL_TITLE="HackiOS Garnet Pre-release ${NEXT_N}"
-            ZIP_NAME="HackiOS-Garnet-DualBoot-${ZIP_VER}-pre.${NEXT_N}.zip"
+            REL_TITLE="${ZIP_VER}-pre.${NEXT_N}"
+            ZIP_NAME="HackiOS-Garnet-${ZIP_VER}-pre.${NEXT_N}.zip"
           fi
 
-          # Build ONE ready-to-flash KernelSU module zip containing ONLY required runtime files + dualboot image
           MOD_STAGE="$RUNNER_TEMP/ksu-mod"
           rm -rf "$MOD_STAGE" dist/release
           mkdir -p "$MOD_STAGE" dist/release
           cp -a dualboot-module/. "$MOD_STAGE/"
+          rm -rf "$MOD_STAGE/src" "$MOD_STAGE/action.sh"
+          clang --target=aarch64-linux-gnu -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static \
+            -fuse-ld=lld -Wl,-e,_start -Wl,--build-id=none \
+            dualboot-module/src/hakios-dsu-direct.c \
+            -o "$MOD_STAGE/bin/hakios-dsu-direct"
+          llvm-strip "$MOD_STAGE/bin/hakios-dsu-direct" 2>/dev/null || llvm-strip-20 "$MOD_STAGE/bin/hakios-dsu-direct" 2>/dev/null || true
+          chmod 0755 "$MOD_STAGE/bin/hakios-dsu-direct" "$MOD_STAGE/post-fs-data.sh"
           cp dist/garnet-ios27-dualboot.img "$MOD_STAGE/garnet-ios27-dualboot.img"
           date -u +%s > "$MOD_STAGE/boot_img.epoch"
           (cd "$MOD_STAGE" && zip -r -9 "$GITHUB_WORKSPACE/dist/release/$ZIP_NAME" \
-            META-INF module.prop action.sh uninstall.sh system webroot garnet-ios27-dualboot.img boot_img.epoch)
+            META-INF customize.sh module.prop post-fs-data.sh uninstall.sh bin webroot garnet-ios27-dualboot.img boot_img.epoch)
           rm -rf "$MOD_STAGE"
 
           {
@@ -449,23 +477,20 @@ jobs:
           ls -lh "dist/release/$ZIP_NAME"
           sha256sum "dist/release/$ZIP_NAME" dist/garnet-ios27-dualboot.img
 
-      - name: Publish GitHub Release (no Actions artifacts)
+      - name: Publish GitHub Release (module zip only; no Actions artifacts)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEED_ROOT: ${{ steps.root-plan.outputs.need_root }}
-          EXTRA_NOTES: ${{ github.event.inputs.notes }}
+          EXTRA_NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
           if [ -z "$(printf '%s' "${EXTRA_NOTES:-}" | tr -d '[:space:]')" ]; then
-            NOTES="Initial build"
+            NOTES="$DEFAULT_NOTES"
           else
             NOTES="$EXTRA_NOTES"
           fi
 
+          # Publish ONLY the KernelSU/Magisk module zip (+ GitHub automatic source archives).
           ASSETS=("dist/release/${zip_name}")
-          if [ "$NEED_ROOT" = "true" ]; then
-            ASSETS+=(dist/userland/root26-darwin.apfs dist/userland/DeviceTree.bin)
-          fi
 
           PRERELEASE_ARGS=()
           if [ "${rel_type}" = "prerelease" ]; then

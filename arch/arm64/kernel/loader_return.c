@@ -1206,45 +1206,122 @@ hk_crash_report(const char *name, int pid, int sig)
 	thread_t thread = current_thread();
 	task_t task = current_task();
 	struct arm_saved_state *ss = find_user_regs(thread);
-	char line[200];
-	uint64_t fp, frame[2];
+	char line[220];
+	uint64_t fp, frame[2], addrs[26];
+	uint32_t naddrs = 0;
+	static int crash_log_enabled = -1;
+	static uint32_t crash_log_count;
+	bool detailed = false;
 
 	if (ss == NULL || !is_saved_state64(ss)) {
 		return;
 	}
+	if (crash_log_enabled < 0) {
+		int on = 0;
+		crash_log_enabled = PE_parse_boot_argn("crash_log", &on, sizeof(on)) && on != 0;
+	}
+	if (crash_log_enabled) {
+		uint32_t n = os_atomic_inc_orig(&crash_log_count, relaxed);
+		if (n < 40) {
+			detailed = true;
+		} else if (n == 40) {
+			loader_log_line("hakios: crash_log: cap reached (40); omitting further details\n");
+		}
+	}
+	addrs[naddrs++] = HK_USER_ADDR(get_saved_state_pc(ss));
+	addrs[naddrs++] = HK_USER_ADDR(get_saved_state_lr(ss));
 	snprintf(line, sizeof(line), "hakios: crash %s[%d] signal %d pc %llx lr %llx sp %llx far %llx esr %llx slide %llx\n",
-	    name, pid, sig, HK_USER_ADDR(get_saved_state_pc(ss)), HK_USER_ADDR(get_saved_state_lr(ss)),
-	    get_saved_state_sp(ss), get_saved_state_far(ss), (unsigned long long)get_saved_state_esr(ss),
-	    (unsigned long long)task->task_shared_region_slide);
+	    name, pid, sig, (unsigned long long)addrs[0], (unsigned long long)addrs[1],
+	    (unsigned long long)get_saved_state_sp(ss), (unsigned long long)get_saved_state_far(ss),
+	    (unsigned long long)get_saved_state_esr(ss), (unsigned long long)task->task_shared_region_slide);
 	loader_log_line(line);
 	snprintf(line, sizeof(line), "hakios:   x0 %llx x1 %llx x2 %llx x3 %llx x8 %llx x16 %llx\n",
-	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
-	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
+	    (unsigned long long)get_saved_state_reg(ss, 0), (unsigned long long)get_saved_state_reg(ss, 1),
+	    (unsigned long long)get_saved_state_reg(ss, 2), (unsigned long long)get_saved_state_reg(ss, 3),
+	    (unsigned long long)get_saved_state_reg(ss, 8), (unsigned long long)get_saved_state_reg(ss, 16));
 	loader_log_line(line);
+	if (detailed) {
+		snprintf(line, sizeof(line), "hakios:   frame regs x4 %llx x5 %llx x6 %llx x7 %llx fp %llx cpsr %x\n",
+		    (unsigned long long)get_saved_state_reg(ss, 4), (unsigned long long)get_saved_state_reg(ss, 5),
+		    (unsigned long long)get_saved_state_reg(ss, 6), (unsigned long long)get_saved_state_reg(ss, 7),
+		    (unsigned long long)get_saved_state_fp(ss), (unsigned)get_saved_state_cpsr(ss));
+		loader_log_line(line);
+		snprintf(line, sizeof(line), "hakios:   frame regs x19 %llx x20 %llx x21 %llx x22 %llx x23 %llx x24 %llx\n",
+		    (unsigned long long)get_saved_state_reg(ss, 19), (unsigned long long)get_saved_state_reg(ss, 20),
+		    (unsigned long long)get_saved_state_reg(ss, 21), (unsigned long long)get_saved_state_reg(ss, 22),
+		    (unsigned long long)get_saved_state_reg(ss, 23), (unsigned long long)get_saved_state_reg(ss, 24));
+		loader_log_line(line);
+		snprintf(line, sizeof(line), "hakios:   frame regs x25 %llx x26 %llx x27 %llx x28 %llx\n",
+		    (unsigned long long)get_saved_state_reg(ss, 25), (unsigned long long)get_saved_state_reg(ss, 26),
+		    (unsigned long long)get_saved_state_reg(ss, 27), (unsigned long long)get_saved_state_reg(ss, 28));
+		loader_log_line(line);
+		/* faulting instructions around pc (pc-16 .. pc+12) when readable */
+		uint64_t pc = addrs[0];
+		if (pc >= 16 && (pc & 3) == 0) {
+			uint32_t insn[8];
+			if (copyin((user_addr_t)(pc - 16), insn, sizeof(insn)) == 0) {
+				snprintf(line, sizeof(line),
+				    "hakios:   frame code @%llx: %08x %08x %08x %08x [%08x] %08x %08x %08x\n",
+				    (unsigned long long)pc, insn[0], insn[1], insn[2], insn[3],
+				    insn[4], insn[5], insn[6], insn[7]);
+				loader_log_line(line);
+			}
+		}
+	}
 	fp = get_saved_state_fp(ss);
 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
 			break;
 		}
-		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
+		uint64_t ret = HK_USER_ADDR(frame[1]);
+		if (naddrs < 26) {
+			addrs[naddrs++] = ret;
+		}
+		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, (unsigned long long)ret);
 		loader_log_line(line);
 		if (frame[0] <= fp) {
 			break;
 		}
 		fp = frame[0];
 	}
-	/* and where this project's own libraries were loaded in it, for the frames that are in them
-	 * (dyld's all_image_infos: version, count, then the array of { load address, path, date });
-	 * ours are those of the small image, which stage0 mounts at /hakios */
+	/* and where loaded libraries were placed (dyld's all_image_infos: version, count, then
+	 * { load address, path, date }). Default: only /hakios/ libraries. With crash_log=1:
+	 * also the main executable (index 0) and any non-shared-cache image matching pc/lr/frames. */
 	if (task->all_image_info_addr != 0) {
 		uint32_t head[2];
 		uint64_t array = 0;
 
 		if (copyin((user_addr_t)task->all_image_info_addr, head, sizeof(head)) == 0 &&
 		    copyin((user_addr_t)task->all_image_info_addr + 8, &array, sizeof(array)) == 0) {
-			for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
+			uint32_t max_imgs = detailed ? 512 : 1024;
+			uint32_t printed = 0;
+			uint64_t best_base[26];
+
+			if (detailed) {
+				for (uint32_t a = 0; a < naddrs; a++) {
+					best_base[a] = 0;
+				}
+				/* pass 1: find closest image base <= each pc/lr/frame outside shared cache */
+				for (uint32_t i = 0; i < head[1] && i < max_imgs; i++) {
+					uint64_t info[3];
+					if (copyin((user_addr_t)(array + 24 * i), info, sizeof(info)) != 0) {
+						break;
+					}
+					if (info[0] == 0 || (info[0] >= 0x180000000ull && info[0] < 0x300000000ull)) {
+						continue;
+					}
+					for (uint32_t a = 0; a < naddrs; a++) {
+						if (addrs[a] >= info[0] && info[0] > best_base[a] &&
+						    (addrs[a] - info[0]) < 0x10000000ull) {
+							best_base[a] = info[0];
+						}
+					}
+				}
+			}
+			for (uint32_t i = 0; i < head[1] && i < max_imgs; i++) {
 				uint64_t info[3];
-				char path[96] = "";
+				char path[112] = "";
+				bool want = false;
 
 				if (copyin((user_addr_t)(array + 24 * i), info, sizeof(info)) != 0) {
 					break;
@@ -1252,15 +1329,28 @@ hk_crash_report(const char *name, int pid, int sig)
 				if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
 					continue;
 				}
+				if (detailed && i == 0) {
+					want = true;
+				} else if (detailed && printed < 16) {
+					for (uint32_t a = 0; a < naddrs; a++) {
+						if (best_base[a] == info[0] && info[0] != 0) {
+							want = true;
+							break;
+						}
+					}
+				}
 				size_t got = 0;
-
 				(void)copyinstr((user_addr_t)info[1], path, sizeof(path) - 1, &got);
 				path[sizeof(path) - 1] = '\0';
-				if (strnstr(path, "/hakios/", sizeof(path)) == NULL) {
+				if (!want && strnstr(path, "/hakios/", sizeof(path)) == NULL) {
 					continue;
 				}
-				snprintf(line, sizeof(line), "hakios:   frame image %llx %s\n", info[0], path);
+				snprintf(line, sizeof(line), "hakios:   frame image %llx %s\n",
+				    (unsigned long long)info[0], path);
 				loader_log_line(line);
+				if (++printed >= 24 && detailed) {
+					break;
+				}
 			}
 		}
 	}

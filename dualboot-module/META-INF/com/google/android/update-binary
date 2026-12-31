@@ -12,8 +12,15 @@ MODPATH="/data/adb/modules_update/hakios_garnet_dualboot"
 rm -rf "$MODPATH"
 mkdir -p "$MODPATH"
 unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >&2
-chmod 0755 "$MODPATH/action.sh" "$MODPATH/uninstall.sh" "$MODPATH/system/bin/hakios-dualboot"
+chown 0:0 "$MODPATH/bin" "$MODPATH/webroot" 2>/dev/null || true
+chmod 0755 "$MODPATH/bin" "$MODPATH/webroot" 2>/dev/null || true
+chown 0:0 "$MODPATH/post-fs-data.sh" "$MODPATH/uninstall.sh" "$MODPATH/bin/hakios-dualboot" "$MODPATH/bin/hakios-dsu-direct" 2>/dev/null || true
+chmod 0755 "$MODPATH/post-fs-data.sh" "$MODPATH/uninstall.sh" "$MODPATH/bin/hakios-dualboot" "$MODPATH/bin/hakios-dsu-direct"
+chcon u:object_r:system_file:s0 "$MODPATH/bin" "$MODPATH/webroot" "$MODPATH/post-fs-data.sh" "$MODPATH/uninstall.sh" "$MODPATH/bin/hakios-dualboot" "$MODPATH/bin/hakios-dsu-direct" 2>/dev/null || true
+chown 0:0 "$MODPATH/module.prop" "$MODPATH/webroot/index.html" 2>/dev/null || true
 chmod 0644 "$MODPATH/module.prop" "$MODPATH/webroot/index.html"
-[ -f "$MODPATH/garnet-ios27-dualboot.img" ] && chmod 0644 "$MODPATH/garnet-ios27-dualboot.img"
+[ -f "$MODPATH/customize.sh" ] && { chown 0:0 "$MODPATH/customize.sh" 2>/dev/null || true; chmod 0644 "$MODPATH/customize.sh"; }
+[ -f "$MODPATH/garnet-ios27-dualboot.img" ] && { chown 0:0 "$MODPATH/garnet-ios27-dualboot.img" 2>/dev/null || true; chmod 0644 "$MODPATH/garnet-ios27-dualboot.img"; }
+[ -f "$MODPATH/boot_img.epoch" ] && { chown 0:0 "$MODPATH/boot_img.epoch" 2>/dev/null || true; chmod 0644 "$MODPATH/boot_img.epoch"; }
 ui_print "- HackiOS Garnet Dual-Boot Manager v1.0 installed"
 exit 0

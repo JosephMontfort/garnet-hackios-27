@@ -240,8 +240,9 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # syncdefaultsd and osanalyticshelper out again: 32 and 39 crashes in four minutes)
     DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd',
             'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
-            # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
-            # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)
+            # (the cameras' hardware daemons; cameracaptured MUST stay allowed in launchd because removing it
+            # broke power-button wake: 6/6 wakes OK with cameracaptured (115405/133740), 0/3 boots woke without
+            # it (143456/144539/155523, ramdisk 0x2063000).)
             'camerad', 'cameraispd', 'restore', 'jetsamproperties', 'usb', 'syncdefaultsd', 'osanalytics',
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
@@ -251,6 +252,11 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # even when var_store skips them on save/load. All overridable via ALLOW="...".)
             'analyticsd', 'IntelligencePlatform', 'intelligenceplatform', 'duetexpertd',
             'siriknowledged', 'sirittsd', 'spotlightknowledged',
+            # (iOS 27.3.1 AI-only pruning, cross-checked with nx789j pack_trial120.py
+            # PRUNED_LAUNCH_DAEMONS; leaves com.apple.batteryintelligenced untouched.)
+            'privatecloudcomputed', 'knowledgeconstructiond', 'servicesintelligenced',
+            'intelligencecontextd', 'siriinferenced', 'textunderstandingd', 'textcomposerd',
+            'SiriTTSTrainingAgent', 'fitnessintelligenced', 'callintelligenced',
             # (r168 131456 cputop/crash audit: ReportCrashService crashed 649x with SIGBUS; biomed spawned
             # IntelligencePlatformComputeService (50.6s CPU); accessoryupdaterd burned 31.2s; BackgroundShortcutRunner
             # burned 228.4s (up to 1.75 cores); promotedcontentd/adprivacyd are ad/telemetry daemons.)

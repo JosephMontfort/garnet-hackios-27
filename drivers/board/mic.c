@@ -2095,6 +2095,7 @@ static bool ring_primed;                        /* the reader is RING_KEEP behin
 static uint64_t ring_skipped, ring_dry;         /* frames skipped, reads that found too little: said when Darwin stops */
 static volatile uint32_t darwin_wants;             /* the device is open */
 static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
+static volatile bool voice_held;                /* voice call owns WCD937x / CODEC_DMA-LPAIF_RXTX-TX-3 */
 
 static void
 ring_put(const int16_t *samples, uint32_t count)
@@ -2251,7 +2252,7 @@ listen(bool for_darwin)
 			tap = 2;
 		}
 		/* (and the run's end, at every level: hakios_mic_dsp_down() waits for this under mic_lock) */
-		if ((for_darwin ? !darwin_wants : elapsed_ms >= mic_secs * 1000ull) || stopping || broken) {
+		if ((for_darwin ? !darwin_wants : elapsed_ms >= mic_secs * 1000ull) || stopping || broken || voice_held) {
 			break;
 		}
 		/*
@@ -2502,7 +2503,7 @@ for_darwin(void)
 		uint64_t began, ns;
 		bool failed, closed;
 
-		if (!darwin_wants) {
+		if (!darwin_wants || voice_held) {
 			sleep_ms(20);
 			continue;
 		}
@@ -2642,6 +2643,105 @@ hakios_mic_dsp_up(void)
 		return;
 	}
 	thread_deallocate(thread);
+}
+
+void
+hakios_mic_voice_hold(bool hold)
+{
+	voice_held = hold;
+	if (!running) {
+		return;
+	}
+	if (hold) {
+		/* Taking and releasing mic_lock waits until any active recording exits listen() and finishes undo(). */
+		lck_mtx_lock(&mic_lock);
+		say("mic: paused for voice call (WCD937x/CODEC_DMA yielded)\n");
+		lck_mtx_unlock(&mic_lock);
+	} else {
+		say("mic: resumed after voice call\n");
+	}
+}
+
+bool
+hakios_mic_voice_hw(bool on)
+{
+	bool ok = false;
+
+	if (!hakios_board_has(HAKIOS_HAS_MIC_WCD938X) ||
+	    hakios_board()->pins.tlmm == 0 || hakios_board()->lpass.tx_macro == 0 ||
+	    !hakios_board()->mic.wired) {
+		say("mic: voice hw skipped (board has no WCD937x/938x mic wiring)\n");
+		return false;
+	}
+	lck_mtx_lock(&mic_lock);
+	if (!on) {
+		undo();
+		lck_mtx_unlock(&mic_lock);
+		say("mic: voice hw torn down (WCD937x/SWR2/DEC1 off)\n");
+		return true;
+	}
+	blocks_from_board();
+	broken = false;
+	if (!clocks_on()) {
+		say("mic: voice hw: Q6PRM clocks refused\n");
+		goto fail;
+	}
+	codec_rail_set(true);
+	if (!reset_release() || !pins_on() || !tx_clocks_on() || !master_on()) {
+		say("mic: voice hw: SWR2/LPASS TX bring-up failed (%s)\n", last_write);
+		goto fail;
+	}
+	sleep_ms(5);
+	if ((codec_device = codec_wait()) == 0) {
+		say("mic: voice hw: WCD937x did not enumerate on SoundWire\n");
+		goto fail;
+	}
+	swr_write(0xf, SWRS_SCP_INT_STATUS_MASK_1, 0x04, 0xf);
+	sleep_ms(10);
+	if (!(bolero_look() && codec_init() && dec1_on() && (!adc_on || adc1_on()) && datapath_on())) {
+		say("mic: voice hw: WCD937x/DEC1 path bring-up failed (%s)\n", last_write);
+		goto fail;
+	}
+	sleep_ms(50);
+	(void)dec1_unmute();
+	sleep_ms(20);
+	(void)dec1_settled();
+	ok = !broken;
+	if (!ok) {
+		say("mic: voice hw: DEC1 unmute/settle failed (%s)\n", last_write);
+		goto fail;
+	}
+	lck_mtx_unlock(&mic_lock);
+	say("mic: voice hw UP (WCD937x dev=%u, SWR2, ADC1->DEC1 48kHz unmuted)\n", codec_device);
+	return true;
+fail:
+	undo();
+	lck_mtx_unlock(&mic_lock);
+	return false;
+}
+
+void
+hakios_mic_voice_telemetry(const char *tag)
+{
+	uint32_t swr_st = 0xffffffffu, dp1_int = 0xffffffffu;
+	uint32_t tx_ctl = 0xffffffffu, tx_cfg0 = 0xffffffffu, tx_vol = 0xffffffffu;
+
+	if (!hakios_board_has(HAKIOS_HAS_MIC_WCD938X) || !hakios_board()->mic.wired) {
+		return;
+	}
+	lck_mtx_lock(&mic_lock);
+	if (tx_macro.base != 0) {
+		tx_ctl = rd(tx_macro.base + TX1_PATH_CTL);
+		tx_cfg0 = rd(tx_macro.base + TX1_PATH_CFG0);
+		tx_vol = rd(tx_macro.base + TX1_VOL_CTL);
+	}
+	if (tx_swr.base != 0) {
+		swr_st = rd(tx_swr.base + 0x00cu);
+		dp1_int = rd(tx_swr.base + 0x1100u);
+	}
+	lck_mtx_unlock(&mic_lock);
+	say("mic: telem[%s] dev=%u SWR2_ST=0x%x DP1_INT=0x%x TX1_CTL=0x%x TX1_CFG0=0x%x TX1_VOL=0x%x\n",
+	    tag ? tag : "?", codec_device, swr_st, dp1_int, tx_ctl, tx_cfg0, tx_vol);
 }
 
 void

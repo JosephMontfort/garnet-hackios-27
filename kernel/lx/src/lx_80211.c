@@ -93,6 +93,7 @@ struct lx_radio {
 	struct lx_heard heard[HEARD_MOST];
 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
 	uint8_t want_bssid[6];			/* ... and, if not all zero, the access point of that name that is wanted */
+	uint8_t want_security;			/* HAKIOS_STA_WPA2_PSK or HAKIOS_STA_OPEN */
 	bool target_fixed;			/* the join has chosen: heard() leaves `target` as it is */
 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
 	struct lx_target target;		/* ... and the best of it */
@@ -130,7 +131,8 @@ struct lx_radio {
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
 	struct ieee80211_key_conf *pairwise_key, *group_key;
-	volatile bool joined;			/* keys set: frames pass */
+	bool open;				/* joined an open (unprotected) network: no keys */
+	volatile bool joined;			/* keys set (or open): frames pass */
 	volatile bool joining;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm: of the network joined, its last beacon or (quality) the driver's average */
@@ -629,17 +631,83 @@ static const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };	/* Microsoft's, which 
  * sender says it is on (3) and whether it announces RSN (48) are taken. Of the network that is
  * wanted, the access point heard best is kept whole.
  */
+static const char *protection_of(uint16_t capability, const uint8_t *elements, unsigned elements_length, unsigned *group_cipher);
+
+static struct linuxkpi_ieee80211_channel *
+target_channel(struct wiphy *wiphy, uint16_t frequency, const uint8_t *elements, unsigned elements_length)
+{
+	struct linuxkpi_ieee80211_channel *channel = linuxkpi_ieee80211_get_channel(wiphy, frequency);
+	const uint8_t *e = element(elements, elements_length, 3);
+
+	if (e != NULL && e[1] == 1 && channel != NULL) {
+		struct linuxkpi_ieee80211_channel *reported = linuxkpi_ieee80211_get_channel(wiphy,
+		    linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
+
+		if (reported != NULL) {
+			channel = reported;
+		}
+	}
+	return (channel);
+}
+
+static const char *
+security_obstacle(uint8_t want_security, uint16_t capability, const uint8_t *elements, unsigned elements_length,
+    unsigned *group_cipher)
+{
+	if (want_security == HAKIOS_STA_OPEN) {
+		*group_cipher = 0;
+		if ((capability & 0x10) != 0 || element(elements, elements_length, 48) != NULL) {
+			return ("it is protected, not an open network");
+		}
+		return (NULL);
+	}
+	return (protection_of(capability, elements, elements_length, group_cipher));
+}
+
+static bool
+candidate_compatible(const struct lx_radio *radio, uint16_t frequency, uint16_t capability, const uint8_t *elements,
+    unsigned elements_length)
+{
+	struct linuxkpi_ieee80211_channel *channel = target_channel(radio->wiphy, frequency, elements, elements_length);
+	unsigned group_cipher = 0;
+
+	if (channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
+		return (false);
+	}
+	return (security_obstacle(radio->want_security, capability, elements, elements_length, &group_cipher) == NULL);
+}
+
+static bool
+candidate_better(const struct lx_radio *radio, uint16_t frequency, uint16_t capability, int signal,
+    const uint8_t *elements, unsigned elements_length)
+{
+	bool cand_ok, cur_ok;
+
+	if (!radio->target.found) {
+		return (true);
+	}
+	cand_ok = candidate_compatible(radio, frequency, capability, elements, elements_length);
+	cur_ok = candidate_compatible(radio, radio->target.frequency, radio->target.capability, radio->target.elements,
+	    radio->target.elements_length);
+	if (cand_ok != cur_ok) {
+		return (cand_ok);
+	}
+	return (signal > radio->target.signal);
+}
+
 static void
 heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned frequency, int signal)
 {
 	struct lx_heard *network = NULL;
 	const uint8_t *elements = frame + 36, *name = element(elements, length - 36, 0);
+	uint16_t capability = (uint16_t)(frame[34] | frame[35] << 8);
 
 	lx_os_lock();
 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
-	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
+	    memcmp(name + 2, radio->want, radio->want_length) == 0 &&
 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed &&
-	    (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, frame + 16, ETH_ALEN) == 0)) {
+	    (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, frame + 16, ETH_ALEN) == 0) &&
+	    candidate_better(radio, (uint16_t)frequency, capability, signal, elements, length - 36)) {
 		/*
 		 * (Only the access point that was asked for, if one was, and only until the join has chosen: a stronger beacon of
 		 * the same name must not replace the address, capability and elements of the one the join is made with.)
@@ -648,7 +716,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 		memcpy(radio->target.address, frame + 16, ETH_ALEN);
 		radio->target.frequency = (uint16_t)frequency;
 		radio->target.interval = (uint16_t)(frame[32] | frame[33] << 8);
-		radio->target.capability = (uint16_t)(frame[34] | frame[35] << 8);
+		radio->target.capability = capability;
 		radio->target.signal = (int8_t)signal;
 		radio->target.elements_length = length - 36;
 		memcpy(radio->target.elements, elements, length - 36);
@@ -1028,7 +1096,7 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb, unsigned flags)
 		 * ath11k_dp_rx_h_mpdu()); one that came in the clear can have been sent by anyone in range. Only the handshake's,
 		 * above, may (mac80211 drops the others the same way: ieee80211_drop_unencrypted()).
 		 */
-		if (!(flags & RX_FLAG_DECRYPTED)) {
+		if (!radio->open && !(flags & RX_FLAG_DECRYPTED)) {
 			radio->unciphered++;
 			return;
 		}
@@ -1062,9 +1130,17 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	}
 	if (f[0] == 0xd0 && length >= 26 && radio->told_action < 16) {
 		/* (what the access point asks that is not answered here: 10/7 a request to move to another (802.11v), 8/0 a
-		 * question whether we are still the station it knows (SA query)) */
+		 * question whether we are still the station it knows (SA query), 4/4 public action e.g. ECSA channel switch) */
+		char hex[16 * 3 + 1];
+		unsigned n = length - 24 < 16 ? length - 24 : 16;
+		unsigned off = 0;
+
+		for (unsigned i = 0; i < n && off + 3 < sizeof(hex); i++) {
+			off += (unsigned)snprintf(hex + off, sizeof(hex) - off, "%s%02x", i ? " " : "", f[24 + i]);
+		}
+		hex[off] = '\0';
 		radio->told_action++;
-		lx_tell("lx: an action frame from the access point: category %u, action %u, %u bytes\n", f[24], f[25], length);
+		lx_tell("lx: an action frame from the access point: category %u, action %u, %u bytes [%s]\n", f[24], f[25], length, hex);
 	}
 	/*
 	 * (Each answer only while the join waits for it: an authentication answered again by the access point -- our
@@ -1555,12 +1631,14 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		*at++ = (uint8_t)channel_of(channel->center_freq);
 		*at++ = 1;
 	}
-	radio->rsn[0] = 48;
-	radio->rsn[1] = 20;
-	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
-	radio->rsn[7] = (uint8_t)group_cipher;
-	memcpy(at, radio->rsn, 22);
-	at += 22;
+	if (!radio->open) {
+		radio->rsn[0] = 48;
+		radio->rsn[1] = 20;
+		memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+		radio->rsn[7] = (uint8_t)group_cipher;
+		memcpy(at, radio->rsn, 22);
+		at += 22;
+	}
 	if (element(target->elements, target->elements_length, 45) != NULL && band->ht_cap.ht_supported) {
 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		    IEEE80211_HT_CAP_SGI_40)));
@@ -1598,14 +1676,14 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
  */
 static const char *
-protection(const struct lx_target *target, unsigned *group_cipher)
+protection_of(uint16_t capability, const uint8_t *elements, unsigned elements_length, unsigned *group_cipher)
 {
-	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
+	const uint8_t *rsn = element(elements, elements_length, 48), *at, *end;
 	bool ccmp = false, passphrase = false;
 	unsigned count;
 
 	if (rsn == NULL) {
-		return (target->capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
+		return (capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
 		       "open network is not joined by this");
 	}
 	at = rsn + 2;
@@ -1806,6 +1884,7 @@ station_leave(struct lx_radio *radio)
 	}
 	kfree(radio->sta_memory);
 	radio->sta_memory = radio->sta = NULL;
+	radio->open = false;
 	radio->reached = IEEE80211_STA_NOTEXIST;
 	station_open(radio);
 }
@@ -1892,8 +1971,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (name_length == 0 || name_length > sizeof(radio->want)) {
 		return (EINVAL);
 	}
-	if (what->security != HAKIOS_STA_WPA2_PSK) {
-		lx_tell("lx: a network without WPA2 and a passphrase is asked for: that is not built\n");
+	if (what->security != HAKIOS_STA_WPA2_PSK && what->security != HAKIOS_STA_OPEN) {
+		lx_tell("lx: a network with unsupported security (%u) is asked for: that is not built\n", what->security);
 		return (ENOTSUP);
 	}
 	if (radio->sta != NULL) {
@@ -1916,6 +1995,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	lx_os_lock();
 	bzero(target, sizeof(*target));
 	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
+	radio->want_security = what->security;
+	radio->open = what->security == HAKIOS_STA_OPEN;
 	radio->target_fixed = false;
 	lx_os_unlock();
 	if ((ret = station_up(radio)) != 0) {
@@ -1928,7 +2009,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 
 		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
 		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
-		    (!target->found || network->signal > target->signal)) {
+		    candidate_better(radio, network->frequency, network->capability, network->signal, network->elements,
+		    network->elements_length)) {
 			target->found = true;
 			memcpy(target->address, network->sender, ETH_ALEN);
 			target->frequency = network->frequency;
@@ -1940,7 +2022,9 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		}
 	}
 	lx_os_unlock();
-	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
+	for (unsigned attempt = 0; attempt < 3 && (!target->found || (is_zero_ether_addr(what->bssid) &&
+	    !candidate_compatible(radio, target->frequency, target->capability, target->elements, target->elements_length)));
+	    attempt++) {
 		station_scan(radio, name, name_length, false, NULL);
 	}
 	/* the choice is made: a beacon heard from here on does not change it (the join goes on with this one's address and elements) */
@@ -1951,45 +2035,44 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
 		return (ENOENT);
 	}
-	channel = linuxkpi_ieee80211_get_channel(hw->wiphy, target->frequency);
-	if ((e = element(target->elements, target->elements_length, 3)) != NULL && e[1] == 1 && channel != NULL &&
-	    linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band)) != NULL) {
-		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
-		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
-	}
-	obstacle = protection(target, &group_cipher);
+	channel = target_channel(hw->wiphy, target->frequency, target->elements, target->elements_length);
+	obstacle = security_obstacle(what->security, target->capability, target->elements, target->elements_length, &group_cipher);
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (group_cipher == 2 ?
+	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (radio->open ?
+	    "open network: it can be joined" : group_cipher == 2 ?
 	    "WPA2 with a passphrase, CCMP, and TKIP to everybody: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") :
 	    "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
+		radio->open = false;
 		return (ENOTSUP);
 	}
 
-	/* the key of the name and the passphrase, and what the handshake needs besides */
+	/* the key of the name and the passphrase, and what the handshake needs besides (skipped for open networks) */
 	began = lx_os_nanoseconds();
 	bzero(&radio->wpa, sizeof(radio->wpa));
-	radio->wpa.group_cipher = group_cipher;
-	if (what->passphrase_length != 0) {
-		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
-	} else {
-		memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
-	}
-	memcpy(radio->wpa.own, vif->addr, ETH_ALEN);
-	memcpy(radio->wpa.peer, target->address, ETH_ALEN);
-	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
-	radio->wpa.rsn = radio->rsn;
-	radio->wpa.rsn_length = 22;
-	/* (the access point's own, which its message 3 must repeat: protection() has found it there) */
-	e = element(target->elements, target->elements_length, 48);
-	radio->wpa.target_rsn = e;
-	radio->wpa.target_rsn_length = e != NULL ? 2u + e[1] : 0;
 	radio->handshake = LX_WPA_NOTHING;
-	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
-	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
+	if (!radio->open) {
+		radio->wpa.group_cipher = group_cipher;
+		if (what->passphrase_length != 0) {
+			lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
+		} else {
+			memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
+		}
+		memcpy(radio->wpa.own, vif->addr, ETH_ALEN);
+		memcpy(radio->wpa.peer, target->address, ETH_ALEN);
+		get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
+		radio->wpa.rsn = radio->rsn;
+		radio->wpa.rsn_length = 22;
+		/* (the access point's own, which its message 3 must repeat: protection_of() has found it there) */
+		e = element(target->elements, target->elements_length, 48);
+		radio->wpa.target_rsn = e;
+		radio->wpa.target_rsn_length = e != NULL ? 2u + e[1] : 0;
+		printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
+		    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
+	}
 
 	/* the access point's address, and its channel, 20 MHz wide */
 	vif->bss_conf.bssid = target->address;
@@ -2084,8 +2167,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 			break;
 		}
 		frame = management(radio, frame, 0x00);
-		/* capabilities: an infrastructure network, protected, and of the access point's own what a station repeats */
-		frame[0] = (uint8_t)(0x01 | 0x10 | (target->capability & 0x20));
+		/* capabilities: an infrastructure network, protected (unless open), and of the access point's own what a station repeats */
+		frame[0] = (uint8_t)(0x01 | (radio->open ? 0 : 0x10) | (target->capability & 0x20));
 		frame[1] = (uint8_t)((target->capability & 0x0500) >> 8);
 		frame[2] = 10;				/* we listen at least every tenth beacon */
 		frame[3] = 0;
@@ -2131,37 +2214,40 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    radio->sta->deflink.supp_rates[channel->band], radio->sta->deflink.ht_cap.ht_supported ? "yes" : "no",
 	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no", radio->sta->deflink.rx_nss);
 
-	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
-	began = lx_os_nanoseconds();
-	lx_os_lock();
-	/*
-	 * (A message that is not good does not end the wait: it may be a forged frame, and a frame that fails its check is discarded
-	 * -- IEEE 802.11i, 8.5.3 -- while the genuine messages can still come. The reason is still said below if the time runs out.)
-	 */
-	while (radio->handshake != LX_WPA_KEYS && radio->handshake != LX_WPA_REFUSED && radio->answer != ANSWER_GONE &&
-	    lx_os_nanoseconds() - began < 8000000000ull) {
-		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
+	ret = 0;
+	if (!radio->open) {
+		/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
+		began = lx_os_nanoseconds();
+		lx_os_lock();
+		/*
+		 * (A message that is not good does not end the wait: it may be a forged frame, and a frame that fails its check is discarded
+		 * -- IEEE 802.11i, 8.5.3 -- while the genuine messages can still come. The reason is still said below if the time runs out.)
+		 */
+		while (radio->handshake != LX_WPA_KEYS && radio->handshake != LX_WPA_REFUSED && radio->answer != ANSWER_GONE &&
+		    lx_os_nanoseconds() - began < 8000000000ull) {
+			lx_os_sleep(&radio->handshake, 20 * 1000000ull);
+		}
+		lx_os_unlock();
+		if (radio->handshake != LX_WPA_KEYS) {
+			lx_tell("lx: THE HANDSHAKE DID NOT COME THROUGH in %llu ms: %s%s (%u of its messages came)\n", (lx_os_nanoseconds() - began) /
+			    1000000ull, radio->answer == ANSWER_GONE ? "the access point has shown us the door (a wrong passphrase gives this)" :
+			    radio->handshake == LX_WPA_REFUSED ? "its message 3 was refused: " : radio->handshake == LX_WPA_BAD ? "a message was "
+			    "not good: " : radio->handshake == LX_WPA_ANSWER ? "our message 2 was not answered (a wrong passphrase gives this)" :
+			    "the access point did not begin it", radio->handshake == LX_WPA_BAD || radio->handshake == LX_WPA_REFUSED ?
+			    radio->handshake_why : "", radio->eapol);
+			error = EAUTH;
+			goto out;
+		}
+		lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
+		radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16, 0, true, &ret);
+		explicit_bzero(radio->wpa.pairwise, sizeof(radio->wpa.pairwise));	/* (the driver's now: no handshake after this one) */
+		if (ret == 0) {
+			radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_length, radio->wpa.group_index, false, &ret);
+		}
+		lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
+		    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
+		    radio->wpa.group_length, ret);
 	}
-	lx_os_unlock();
-	if (radio->handshake != LX_WPA_KEYS) {
-		lx_tell("lx: THE HANDSHAKE DID NOT COME THROUGH in %llu ms: %s%s (%u of its messages came)\n", (lx_os_nanoseconds() - began) /
-		    1000000ull, radio->answer == ANSWER_GONE ? "the access point has shown us the door (a wrong passphrase gives this)" :
-		    radio->handshake == LX_WPA_REFUSED ? "its message 3 was refused: " : radio->handshake == LX_WPA_BAD ? "a message was "
-		    "not good: " : radio->handshake == LX_WPA_ANSWER ? "our message 2 was not answered (a wrong passphrase gives this)" :
-		    "the access point did not begin it", radio->handshake == LX_WPA_BAD || radio->handshake == LX_WPA_REFUSED ?
-		    radio->handshake_why : "", radio->eapol);
-		error = EAUTH;
-		goto out;
-	}
-	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16, 0, true, &ret);
-	explicit_bzero(radio->wpa.pairwise, sizeof(radio->wpa.pairwise));	/* (the driver's now: no handshake after this one) */
-	if (ret == 0) {
-		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_length, radio->wpa.group_index, false, &ret);
-	}
-	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
-	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
-	    radio->wpa.group_length, ret);
 	if (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {
 		error = -ret;
 		goto out;

@@ -33,6 +33,8 @@ struct hm_diag_hist {
 struct hm_diag_window {
 	unsigned long buffers, presents, passes, draws, dispatches, copies, gmemPasses, tiles, binned;
 	unsigned long sysmemPasses, fetchPasses;
+	unsigned long freshenHoisted, freshenSplit, passSplits, gmemDepthDrops, nullTexDraws, shadowBlitRefreshes;
+	unsigned vscOverflow;
 	double gmemPassMs, sysmemPassMs;
 	double doneSum, doneMax, encodeSum, encodeMax;
 	unsigned long encodes, done[5];       /* commit to done: <=8, <=16.7, <=33, <=100, >100 ms */
@@ -122,6 +124,10 @@ hm_diag_report(const struct hm_diag_window *w, double seconds)
 	hm_print("diag: gmem passes %lu (%lu tiles, %lu binned, %.0f ms) sysmem %lu (%.0f ms) fetch %lu%s%s\n",
 	    w->gmemPasses, w->tiles, w->binned, w->gmemPassMs, w->sysmemPasses, w->sysmemPassMs, w->fetchPasses,
 	    w->gmemWhy[0] ? ", left in sysmem: " : "", w->gmemWhy);
+	if (w->freshenHoisted || w->freshenSplit || w->passSplits || w->gmemDepthDrops || w->nullTexDraws || w->vscOverflow || w->shadowBlitRefreshes) {
+		hm_print("diag: glitch_tel: freshen_hoist=%lu freshen_split=%lu pass_splits=%lu gmem_depth_drops=%lu null_tex=%lu vsc_ovf=%u shadow_blit_ref=%lu\n",
+		    w->freshenHoisted, w->freshenSplit, w->passSplits, w->gmemDepthDrops, w->nullTexDraws, w->vscOverflow, w->shadowBlitRefreshes);
+	}
 	{
 		unsigned long long mh = 0, dh = 0, co = 0, dw = 0, cu = 0, ev = 0;
 		unsigned ent = 0;
@@ -268,6 +274,33 @@ hm_diag_done_attr(double seconds, unsigned passes, unsigned draws, unsigned disp
 		if (gmemWhy != NULL && gmemWhy[0] != 0) {
 			snprintf(w->gmemWhy, sizeof(w->gmemWhy), "%s", gmemWhy);
 		}
+	}
+	pthread_mutex_unlock(&hm_diag.lock);
+}
+
+static void
+hm_diag_glitch(unsigned freshenHoisted, unsigned freshenSplit, unsigned passSplits, unsigned gmemDepthDrops,
+    unsigned nullTexDraws, unsigned vscOverflow)
+{
+	pthread_mutex_lock(&hm_diag.lock);
+	if (hm_diag_ready()) {
+		struct hm_diag_window *w = &hm_diag.w;
+		w->freshenHoisted += freshenHoisted;
+		w->freshenSplit += freshenSplit;
+		w->passSplits += passSplits;
+		w->gmemDepthDrops += gmemDepthDrops;
+		w->nullTexDraws += nullTexDraws;
+		if (vscOverflow) w->vscOverflow = 1;
+	}
+	pthread_mutex_unlock(&hm_diag.lock);
+}
+
+static void
+hm_diag_shadow_blit_refresh(void)
+{
+	pthread_mutex_lock(&hm_diag.lock);
+	if (hm_diag_ready()) {
+		hm_diag.w.shadowBlitRefreshes++;
 	}
 	pthread_mutex_unlock(&hm_diag.lock);
 }

@@ -87,7 +87,8 @@
 #define AR_APM_PARAM_I2S_INTF_CFG       0x08001019u
 #define AR_APM_PARAM_TDM_INTF_CFG       0x0800101Bu /* verified in Garnet Mise_acdb_cal.acdb (5 hits; 0x101A=0) */
 #define AR_APM_PARAM_CODEC_DMA_INTF_CFG 0x08001063u
-#define AR_APM_PARAM_HW_EP_DMA_ALIGN    0x0800106Au /* 2 = MSB aligned (required for 32-bit TDM) */
+#define AR_APM_PARAM_TDM_LANE_CFG       0x0800106Au /* struct { uint16_t lane_mask, reserved; } = { 2, 0 } (NOT DMA_DATA_ALIGN 0x08001233) */
+#define AR_APM_PARAM_HW_EP_DMA_ALIGN    AR_APM_PARAM_TDM_LANE_CFG /* legacy alias; kept for existing callers/tests */
 #define AR_APM_PARAM_HW_EP_POWER_MODE   0x08001176u
 
 /* Properties */

@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "camera_isp.h"
@@ -35,6 +36,25 @@ isp_init(struct isp *isp)
 		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
 		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
 	}
+}
+
+void
+isp_reset_sensor(struct isp *isp)
+{
+	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
+	isp->digital = 1;
+	memset(isp->ccm, 0, sizeof(isp->ccm));
+	for (int i = 0; i < 3; i++) {
+		isp->ccm[i][i] = 1;
+	}
+	isp->lsc.on = false;
+	isp->asked = false;
+	isp->asked_lines = isp->asked_gain = isp->asked_frame_lines = 0;
+	isp->asked_wait = 0;
+	isp->wb_started = false;
+	isp->wb_sequence = 0;
+	isp->wb_to[0] = isp->wb_to[1] = 0;
+	isp->wb_neutral = 0;
 }
 
 bool
@@ -234,19 +254,23 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
+	double bias = isp->ev_bias < -4.0f ? -4.0 : isp->ev_bias > 4.0f ? 4.0 : isp->ev_bias;
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double target = 0.15 * WHITE * pow(2.0, bias);
+	target = target < 0.015 * WHITE ? 0.015 * WHITE : target > 0.78 * WHITE ? 0.78 * WHITE : target;
+	double mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
-		return false;                   /* (the last change not in the frames yet) */
+	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
+		return false;                   /* (the last change not in the frames yet; after 15 frames: AE moves on) */
 	}
+	isp->asked_wait = 0;
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
+	if (bias <= 0.1 && bright * ratio > 0.9 * WHITE && bright > 0) {
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
@@ -255,16 +279,20 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
-		lines = want < 4 ? 4 : (uint32_t)want;
+		lines = want < 8 ? 8 : (uint32_t)want;
 		gain = f->gain_unity;
 	} else if (want <= (double)fast * 16) {
 		lines = fast;
-		gain = (uint32_t)(want / fast * f->gain_unity);
+		gain = (uint32_t)(want / fast * f->gain_unity + 0.5);
 		/*
 		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
 		 */
-		gain = gain > f->gain_max ? f->gain_max : gain;
+		if (gain > f->gain_max) {
+			digital = want / ((double)lines * f->gain_max / f->gain_unity);
+			digital = digital > 4 ? 4 : digital;
+			gain = f->gain_max;
+		}
 	} else {
 		lines = (uint32_t)(want / 16);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
@@ -331,21 +359,62 @@ isp_cct(const struct isp *isp)
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
+/*
+ * Without a tuning's reference lights: red's gain times blue's changes little with colour temperature,
+ * whereas green/magenta tint shifts the product. Garnet OV64B40 / OV16A1Q ranges measured from hardware logs.
+ */
+static void
+keep_tint(const struct hakios_camera_frame *f, float *r, float *b, bool start)
+{
+	static const struct {
+		const char      *chip;
+		float           least, most;
+		float           red, blue;
+	} of[] = {
+		{ "ov64b40", 2.4f, 3.8f, 1.55f, 1.95f },
+		{ "ov16a1q", 2.2f, 3.3f, 1.75f, 1.55f },
+		{ "imx355",  3.1f, 4.3f, 2.01f, 1.69f },
+		{ "s5khp3",  2.4f, 4.0f, 1.65f, 1.85f },
+	};
+
+	if (f == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+		if (strncasecmp(f->chip, of[i].chip, sizeof(f->chip)) == 0) {
+			float p = *r * *b, k = p < of[i].least ? of[i].least / p : p > of[i].most ? of[i].most / p : 1;
+
+			*r = start ? of[i].red : *r * sqrtf(k);
+			*b = start ? of[i].blue : *b * sqrtf(k);
+		}
+	}
+}
+
 void
-isp_awb(struct isp *isp, const struct isp_stats *s)
+isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s)
 {
 	/*
-	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
-	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
+	 * Ported from melvincarroz/ios-hyper: do not trust neutral_cells on frame 1 when WB is still 1.0
+	 * (it locked onto green/pink cells and crept 1%/frame for hundreds of frames); snap immediately
+	 * on the first frame with enough grey cells, then blend neutral_cells smoothly once wb_started.
 	 */
-	float r, b;
+	float r, b, w = 0;
+	bool many = s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01;
+	uint64_t seq = f != NULL ? f->sequence : 0;
 
-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
-		r = (float)(1 / s->neutral[0]);
-		b = (float)(1 / s->neutral[1]);
-	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
+	if (!isp->wb_started && isp->wb_sequence == 0) {
+		isp->wb_sequence = seq;
+		keep_tint(f, &isp->wb[0], &isp->wb[2], true);
+	}
+	if (many) {
 		r = (float)(1 / s->grey[0]);
 		b = (float)(1 / s->grey[1]);
+		if (isp->wb_started && s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
+			w = ((float)s->neutral_cells / s->grey_cells - 0.15f) / 0.20f;
+			w = w < 0 ? 0 : w > 1 ? 1 : w;
+			r += ((float)(1 / s->neutral[0]) - r) * w;
+			b += ((float)(1 / s->neutral[1]) - b) * w;
+		}
 	} else if (s->mean[0] >= 2 && s->mean[1] >= 2 && s->mean[2] >= 2) {
 		r = (float)(s->mean[1] / s->mean[0]);
 		b = (float)(s->mean[1] / s->mean[2]);
@@ -356,9 +425,7 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	/*
 	 * Onto the line of the reference lights: a scene's own colours pull grey world off it -- a pink
 	 * screen, a green wall -- and off it is what shows as green or magenta, while along it is a
-	 * warmer or colder white. (The wide camera under a warm white LED: grey world of the room with a
-	 * screen in it 15 % short in both red and blue, the light measured on a white sheet; kept to the
-	 * line, 2 % off.)
+	 * warmer or colder white.
 	 */
 	if (isp->tuning != NULL && isp->tuning->refs >= 2) {
 		const struct isp_tuning *t = isp->tuning;
@@ -368,11 +435,21 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		on_reference_line(t, 1 / r, 1 / b, &i, &u);
 		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+	} else {
+		keep_tint(f, &r, &b, false);
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	uint64_t frames = isp->wb_sequence != 0 && seq > isp->wb_sequence ? seq - isp->wb_sequence : 1;
+	float k = isp->wb_started || !many ? 1 - powf(0.9f, frames > 30 ? 30.0f : (float)frames) : 1;
+
+	isp->wb_started = isp->wb_started || many;
+	isp->wb_sequence = seq;
+	isp->wb_to[0] = r;
+	isp->wb_to[1] = b;
+	isp->wb_neutral = w;
+	isp->wb[0] += (r - isp->wb[0]) * k;
+	isp->wb[2] += (b - isp->wb[2]) * k;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */
@@ -643,11 +720,18 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 	uint8_t yline[2][8192], uvline[8192 + 2];
 
 	/* each column of the picture (in its order: turned, from the frame's other end): its cell, the shading's place */
-	uint32_t *col_byte = malloc(sizeof(uint32_t) * width);
-	uint8_t *col_o = malloc(width), *col_seg = malloc(width);
-	uint16_t *col_fx = malloc(sizeof(uint16_t) * width);
+	uint32_t col_byte_s[4096];
+	uint8_t col_o_s[4096], col_seg_s[4096];
+	uint16_t col_fx_s[4096];
+	bool heap_cols = width > 4096;
+	uint32_t *col_byte = heap_cols ? malloc(sizeof(uint32_t) * width) : col_byte_s;
+	uint8_t *col_o = heap_cols ? malloc(width) : col_o_s;
+	uint8_t *col_seg = heap_cols ? malloc(width) : col_seg_s;
+	uint16_t *col_fx = heap_cols ? malloc(sizeof(uint16_t) * width) : col_fx_s;
 	if (col_byte == NULL || col_o == NULL || col_seg == NULL || col_fx == NULL) {
-		free(col_byte), free(col_o), free(col_seg), free(col_fx);
+		if (heap_cols) {
+			free(col_byte), free(col_o), free(col_seg), free(col_fx);
+		}
 		return false;
 	}
 	uint64_t step = ((uint64_t)cw << 16) / width;
@@ -696,50 +780,93 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 				}
 			}
 		}
+		const int32_t m00 = m[0][0], m01 = m[0][1], m02 = m[0][2];
+		const int32_t m10 = m[1][0], m11 = m[1][1], m12 = m[1][2];
+		const int32_t m20 = m[2][0], m21 = m[2][1], m22 = m[2][2];
+		const int32_t k0 = k[0], k1 = k[1], k2 = k[2], k3 = k[3], k4 = k[4], k5 = k[5], k6 = k[6], k7 = k[7], k8 = k[8];
+		const uint8_t *const gamma = isp->gamma;
+		const size_t raw_stride = f->stride;
+		const uint8_t *const top0 = top[0], *const top1 = top[1];
+		uint8_t *const y0p = yline[0], *const y1p = second ? yline[1] : NULL;
+		const int32_t (*const q0)[LSC_W] = rg[0];
+
+#define PIXEL_EVAL(top_ptr, cb_v, o_v, gr_v, gg_v, gb_v, p0_o, p1_o, p2_o) do { \
+			const uint8_t *g0 = (top_ptr) + (cb_v), *gl = g0 + raw_stride; \
+			const uint8_t sh0 = (uint8_t)((o_v) * 2), sh1 = (uint8_t)(sh0 + 2); \
+			int v[4]; \
+			v[0] = (g0[o_v] << 2 | ((g0[4] >> sh0) & 3)) - 64; if (v[0] < 0) v[0] = 0; \
+			v[1] = (g0[(o_v) + 1] << 2 | ((g0[4] >> sh1) & 3)) - 64; if (v[1] < 0) v[1] = 0; \
+			v[2] = (gl[o_v] << 2 | ((gl[4] >> sh0) & 3)) - 64; if (v[2] < 0) v[2] = 0; \
+			v[3] = (gl[(o_v) + 1] << 2 | ((gl[4] >> sh1) & 3)) - 64; if (v[3] < 0) v[3] = 0; \
+			int32_t R = (v[r] * (gr_v)) >> 12, G = ((v[g1] + v[g2]) * (gg_v)) >> 13, B = (v[b] * (gb_v)) >> 12; \
+			int32_t o0 = (m00 * R + m01 * G + m02 * B + 128) >> 8; \
+			int32_t o1 = (m10 * R + m11 * G + m12 * B + 128) >> 8; \
+			int32_t o2 = (m20 * R + m21 * G + m22 * B + 128) >> 8; \
+			(p0_o) = gamma[o0 < 0 ? 0 : o0 > 4095 ? 4095 : o0]; \
+			(p1_o) = gamma[o1 < 0 ? 0 : o1 > 4095 ? 4095 : o1]; \
+			(p2_o) = gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2]; \
+		} while (0)
+
+		/* Unrolled 2x2 block loop: shares the smooth 17x13 LSC interpolation across each 2x2 chroma block. */
+		uint32_t x = 0;
+		for (; second && x + 1 < width; x += 2) {
+			const uint32_t seg = col_seg[x], fx = col_fx[x];
+			const int32_t gr = q0[0][seg] + (((q0[0][seg + 1] - q0[0][seg]) * (int32_t)fx) >> 12);
+			const int32_t gg = q0[1][seg] + (((q0[1][seg + 1] - q0[1][seg]) * (int32_t)fx) >> 12);
+			const int32_t gb = q0[2][seg] + (((q0[2][seg + 1] - q0[2][seg]) * (int32_t)fx) >> 12);
+			const uint32_t cb0 = col_byte[x], o0v = col_o[x];
+			const uint32_t cb1 = col_byte[x + 1], o1v = col_o[x + 1];
+			uint8_t p0, p1, p2;
+			int32_t s0, s1, s2;
+
+			PIXEL_EVAL(top0, cb0, o0v, gr, gg, gb, p0, p1, p2);
+			y0p[x] = (uint8_t)((k0 * p0 + k1 * p1 + k2 * p2 + oy) >> 16);
+			s0 = p0; s1 = p1; s2 = p2;
+
+			PIXEL_EVAL(top1, cb0, o0v, gr, gg, gb, p0, p1, p2);
+			y1p[x] = (uint8_t)((k0 * p0 + k1 * p1 + k2 * p2 + oy) >> 16);
+			s0 += p0; s1 += p1; s2 += p2;
+
+			PIXEL_EVAL(top0, cb1, o1v, gr, gg, gb, p0, p1, p2);
+			y0p[x + 1] = (uint8_t)((k0 * p0 + k1 * p1 + k2 * p2 + oy) >> 16);
+			s0 += p0; s1 += p1; s2 += p2;
+
+			PIXEL_EVAL(top1, cb1, o1v, gr, gg, gb, p0, p1, p2);
+			y1p[x + 1] = (uint8_t)((k0 * p0 + k1 * p1 + k2 * p2 + oy) >> 16);
+			s0 += p0; s1 += p1; s2 += p2;
+
+			int32_t cbv = (k3 * s0 + k4 * s1 + k5 * s2 + (128 << 18) + (1 << 17) - 1) >> 18;
+			int32_t crv = (k6 * s0 + k7 * s1 + k8 * s2 + (128 << 18) + (1 << 17) - 1) >> 18;
+			uvo[x] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
+			uvo[x + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
+		}
 		int32_t sum[3] = { 0, 0, 0 };
-		for (uint32_t x = 0; x < width; x++) {
+		for (; x < width; x++) {
 			const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
 
 			for (int l = 0; l < 2; l++) {
-				const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
-				int v[4];
-
-				v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
-				v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
-				v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
-				v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
-				for (int i = 0; i < 4; i++) {
-					v[i] = v[i] < 0 ? 0 : v[i];
-				}
 				const int32_t (*q)[LSC_W] = rg[l];
 				int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
 				int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
 				int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
-				int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
-				uint8_t px[3];
+				uint8_t p0, p1, p2;
 
-				for (int c = 0; c < 3; c++) {
-					int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
-
-					px[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
-				}
+				PIXEL_EVAL(top[l], cb, o, gr, gg, gb, p0, p1, p2);
 				if (yo[l] != NULL) {
-					yo[l][x] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
+					yo[l][x] = (uint8_t)((k0 * p0 + k1 * p1 + k2 * p2 + oy) >> 16);
 				}
-				/* (a picture of an odd height: its last line counted twice for the chroma, as nv12_pair() has it) */
-				sum[0] += px[0];
-				sum[1] += px[1];
-				sum[2] += px[2];
+				sum[0] += p0;
+				sum[1] += p1;
+				sum[2] += p2;
 			}
 			if ((x & 1) == 1 || x + 1 == width) {
 				if ((x & 1) == 0) {
-					/* (an odd width: the last column counted twice) */
 					sum[0] *= 2;
 					sum[1] *= 2;
 					sum[2] *= 2;
 				}
-				int32_t cbv = (k[3] * sum[0] + k[4] * sum[1] + k[5] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
-				int32_t crv = (k[6] * sum[0] + k[7] * sum[1] + k[8] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+				int32_t cbv = (k3 * sum[0] + k4 * sum[1] + k5 * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+				int32_t crv = (k6 * sum[0] + k7 * sum[1] + k8 * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
 				uint32_t ux = x & ~1u;
 
 				uvo[ux] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
@@ -747,13 +874,16 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 				sum[0] = sum[1] = sum[2] = 0;
 			}
 		}
+#undef PIXEL_EVAL
 		memcpy(y + (size_t)row * y_stride, yline[0], width);
 		if (second) {
 			memcpy(y + (size_t)(row + 1) * y_stride, yline[1], width);
 		}
 		memcpy(uv + (size_t)(row / 2) * uv_stride, uvline, (width + 1) & ~1u);
 	}
-	free(col_byte), free(col_o), free(col_seg), free(col_fx);
+	if (heap_cols) {
+		free(col_byte), free(col_o), free(col_seg), free(col_fx);
+	}
 	return true;
 }
 
@@ -1452,4 +1582,45 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 		}
 	}
 	isp->lsc.on = true;
+}
+
+/*
+ * Subtle 3x3 unsharp mask on a completed still luma plane: restores crispness after bilinear
+ * demosaic without introducing stripe-boundary seams or amplifying flat-region noise.
+ */
+void
+isp_sharpen_luma(uint8_t *y, size_t stride, uint32_t width, uint32_t height)
+{
+	if (y == NULL || width < 3 || height < 3 || stride < width) {
+		return;
+	}
+	uint8_t *prev = malloc(width), *curr = malloc(width);
+	if (prev == NULL || curr == NULL) {
+		free(prev);
+		free(curr);
+		return;
+	}
+	memcpy(prev, y, width);
+	memcpy(curr, y + stride, width);
+	for (uint32_t r = 1; r + 1 < height; r++) {
+		const uint8_t *next = y + (size_t)(r + 1) * stride;
+		uint8_t *dst = y + (size_t)r * stride;
+
+		for (uint32_t x = 1; x + 1 < width; x++) {
+			int c = curr[x];
+			int blur = (prev[x - 1] + 2 * prev[x] + prev[x + 1] +
+			    2 * curr[x - 1] + 4 * c + 2 * curr[x + 1] +
+			    next[x - 1] + 2 * next[x] + next[x + 1] + 8) >> 4;
+			int diff = c - blur;
+
+			if (diff > 2 || diff < -2) {
+				int out = c + ((diff * 90) >> 8);        /* ~0.35 strength */
+				dst[x] = (uint8_t)(out < 0 ? 0 : out > 255 ? 255 : out);
+			}
+		}
+		memcpy(prev, curr, width);
+		memcpy(curr, next, width);
+	}
+	free(prev);
+	free(curr);
 }

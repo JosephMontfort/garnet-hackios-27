@@ -429,6 +429,23 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 }
 
 /*
+ * The side button pressed and let go, to wake the display. The release comes 40 ms after the press: SpringBoard sorts
+ * the two by their time, and with the same time in both the release could come first, after which the side button did
+ * nothing any more (melvincarroz/ios-hyper 4dbb3f7, found by chashaochang/nx789j-hackios).
+ */
+static void
+press_lock_button(IOHIDServiceClientRef buttons, uint64_t time)
+{
+	struct hakios_touch press = { .time = time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+	send_button(buttons, &press);
+	usleep(40000);
+	press.time = mach_absolute_time();
+	press.type = HAKIOS_BUTTON_UP;
+	send_button(buttons, &press);
+}
+
+/*
  * Where the samples that would have lifted them may be lost (the device given up on and opened again):
  * every finger that is down lifted where it was last, and every button that is held let go -- or the
  * window server keeps a finger on the screen, or the side button held, for good.
@@ -599,11 +616,7 @@ input_thread(__unused void *arg)
 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 			 * press it for the finger, and keep the rest of this touch to ourselves.
 			 */
-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-			send_button(buttons, &press);
-			press.type = HAKIOS_BUTTON_UP;
-			send_button(buttons, &press);
+			press_lock_button(buttons, t.time);
 			waking |= 1u << (t.finger & 31);
 		} else if (waking & (1u << (t.finger & 31))) {
 			if (t.type == HAKIOS_TOUCH_UP) {

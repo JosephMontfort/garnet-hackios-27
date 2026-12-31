@@ -409,8 +409,7 @@
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(3, 5, 9, 0.82);
-    backdrop-filter: blur(4px);
+    background: rgba(5, 7, 11, 0.9);
     z-index: 50;
   }
   body.editor-open .editor-backdrop { display: block; }
@@ -426,26 +425,13 @@
     padding: 12px;
     border-radius: 14px;
     background: var(--surface);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.16);
     z-index: 60;
   }
   body.editor-open .editor-box .preview-edit {
     min-height: 140px;
     max-height: clamp(140px, calc(var(--vv-h, 600px) - 150px), 340px);
     resize: none;
-  }
-  .loader-note {
-    margin-top: 6px;
-    padding: 7px 9px;
-    border-radius: 9px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-family: var(--mono);
-    font-size: 0.65rem;
-    color: var(--muted);
-    line-height: 1.4;
-    word-break: break-word;
   }
   .hw-grid {
     display: grid;
@@ -578,6 +564,310 @@
   }
   .note { margin-top: 8px; font-size: 0.72rem; color: var(--muted); }
   .note.warn { color: #fcd34d; }
+
+  .stat-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .stat-fallback {
+    margin-top: 6px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    color: #fde68a;
+    font-size: 0.69rem;
+  }
+  .stat-prompt {
+    margin-top: 3px;
+    font-size: 0.71rem;
+    color: #fca5a5;
+  }
+
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(5, 7, 11, 0.9);
+    align-items: flex-end;
+    justify-content: center;
+    padding: 12px;
+  }
+  .modal-backdrop.open { display: flex; }
+  @media (min-width: 540px) {
+    .modal-backdrop { align-items: center; }
+  }
+  .modal-sheet {
+    width: 100%;
+    max-width: 540px;
+    max-height: calc(var(--vv-h, 100vh) - 28px);
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  .modal-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+  .modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .modal-title {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fp-bar {
+    padding: 10px 14px 0;
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .fp-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .fp-tab {
+    border: 0;
+    border-radius: 7px;
+    padding: 7px 10px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .fp-tab.active {
+    background: var(--surface-3);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+  }
+  .fp-filter {
+    width: 100%;
+    font-size: 0.76rem;
+    padding: 7px 10px;
+  }
+  .modal-body {
+    padding: 10px 14px 12px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    flex: 1 1 auto;
+    min-height: 160px;
+  }
+  .modal-foot {
+    padding: 10px 14px 13px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    flex: 0 0 auto;
+  }
+
+  .fp-section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.67rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 2px 0 7px;
+  }
+  .fp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .fp-chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .fp-chip.active {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #bfdbfe;
+  }
+  .fp-crumb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .fp-crumb-path {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--mono);
+    font-size: 0.69rem;
+    color: var(--text-2);
+    background: #080a0f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fp-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: 0 54px;
+    contain: layout style;
+  }
+  .fp-row:active { background: var(--surface-3); }
+  .fp-row.active {
+    border-color: rgba(34, 197, 94, 0.5);
+    background: rgba(34, 197, 94, 0.1);
+  }
+  .fp-more-btn {
+    width: 100%;
+    margin-top: 4px;
+  }
+  .fp-row-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .fp-ico { font-size: 0.92rem; line-height: 1.25; flex: 0 0 auto; }
+  .fp-text { min-width: 0; flex: 1; }
+  .fp-name {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }
+  .fp-meta {
+    margin-top: 2px;
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .fp-empty {
+    padding: 12px 10px;
+    border-radius: 10px;
+    border: 1px dashed var(--border-strong);
+    color: var(--muted);
+    font-size: 0.75rem;
+    text-align: center;
+  }
+  .fp-err {
+    display: none;
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(239, 68, 68, 0.13);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #fecaca;
+    font-size: 0.73rem;
+  }
+  .fp-err.show { display: block; }
+  .fp-manual {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .fp-manual .text-in {
+    min-width: 0;
+    font-size: 0.72rem;
+    padding: 7px 9px;
+  }
+
+  .cd-box {
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    margin-bottom: 10px;
+    font-size: 0.8rem;
+    color: var(--text-2);
+  }
+  .cd-box.warn {
+    background: rgba(239, 68, 68, 0.1);
+    border-color: rgba(239, 68, 68, 0.34);
+    color: #fecaca;
+  }
+  .cd-kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 3px 0;
+    font-size: 0.76rem;
+  }
+  .cd-kv b { color: var(--text); font-family: var(--mono); }
+  .cd-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.28);
+    font-size: 0.78rem;
+    color: #fee2e2;
+    cursor: pointer;
+  }
+  .cd-check input {
+    margin-top: 2px;
+    width: 17px;
+    height: 17px;
+    flex: 0 0 auto;
+    accent-color: var(--danger);
+  }
+  body.modal-open { overflow: hidden; }
 </style>
 </head>
 <body>
@@ -616,7 +906,13 @@
           <span class="pill neutral" id="img-src-pill">...</span>
         </div>
         <div class="stat-v" id="s-img">...</div>
+        <div class="stat-prompt" id="s-img-prompt" style="display:none;">Tap Choose File to select a .img file.</div>
         <div class="stat-path" id="s-img-path"></div>
+        <div class="stat-fallback" id="s-img-fallback" style="display:none;">Previous custom file was deleted &mdash; reverted to auto-detect.</div>
+        <div class="stat-actions">
+          <button type="button" class="btn sec sm" data-act="pick-dualboot" id="btn-pick-img" onclick="openFilePicker('dualboot')">Choose File</button>
+          <button type="button" class="btn sec sm" data-act="reset-dualboot" id="btn-reset-img" style="display:none;" onclick="resetAsset('dualboot')">Reset to Auto</button>
+        </div>
       </div>
       <div class="stat full">
         <div class="stat-top">
@@ -624,7 +920,13 @@
           <span class="pill neutral" id="sys-src-pill">...</span>
         </div>
         <div class="stat-v" id="s-sys">...</div>
+        <div class="stat-prompt" id="s-sys-prompt" style="display:none;">Tap Choose File to select a .apfs file.</div>
         <div class="stat-path" id="s-sys-path"></div>
+        <div class="stat-fallback" id="s-sys-fallback" style="display:none;">Previous custom file was deleted &mdash; reverted to auto-detect.</div>
+        <div class="stat-actions">
+          <button type="button" class="btn sec sm" data-act="pick-system" id="btn-pick-sys" onclick="openFilePicker('system')">Choose File</button>
+          <button type="button" class="btn sec sm" data-act="reset-system" id="btn-reset-sys" style="display:none;" onclick="resetAsset('system')">Reset to Auto</button>
+        </div>
       </div>
       <div class="stat full">
         <div class="stat-k">DSU Allocation</div>
@@ -664,6 +966,7 @@
         <button class="btn sec" onclick="hideConfirm()">Cancel</button>
       </div>
     </div>
+    <div class="note warn" id="action-reason" style="display:none;"></div>
     <div class="note">Back up stock recovery once before flashing. Updating <b>system.apfs</b> with the same userdata size keeps iOS data.</div>
   </section>
 
@@ -713,12 +1016,20 @@
       </select>
     </div>
     <div class="note warn" id="persist-note" style="display:none;"></div>
+    <div class="divider" style="margin:12px 0;"></div>
+    <div class="setting-row">
+      <div style="min-width:0;">
+        <div class="setting-label">Clear iOS Data</div>
+        <div class="setting-sub">Erases iOS apps, settings &amp; accounts without changing userdata size or reflashing system.apfs</div>
+      </div>
+      <button type="button" class="btn danger sm" data-act="clear-ios-data" id="btn-clear-ios-data" onclick="openClearDataModal()" disabled style="flex:0 0 auto;">Clear iOS Data</button>
+    </div>
+    <div class="note" id="clear-data-note" style="display:none;"></div>
   </section>
 
   <section class="card">
     <div class="card-head">
       <span class="card-title">Hardware</span>
-      <span class="pill ok" id="cmd-len-pill">0 / 2800</span>
     </div>
     <div class="seg-block">
       <div class="arg-label">Display Refresh Rate</div>
@@ -737,12 +1048,14 @@
       </div>
       <div class="seg-sub">Normal uses Pattern 1 fallback (<code>haptic=5 haptic_fifo=0</code>). FIFO streams waveforms in sync with audio (<code>haptic=5 haptic_fifo=1</code>).</div>
     </div>
-    <div class="note" style="margin-top:9px;">Always enabled: GPU &amp; Metal (Arcturus), Modem, Camera, Touchscreen (GENI), Battery &amp; Keys, Backlight.</div>
     <div class="divider" style="margin:12px 0;"></div>
     <div class="editor-backdrop" id="editor-backdrop" onclick="closeEditorSheet()"></div>
     <div class="editor-box" id="editor-box">
       <div class="card-head" style="margin-bottom:6px;">
-        <span class="card-title">Command Line (Editable)</span>
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="card-title">Command Line (Editable)</span>
+          <span class="pill ok" id="cmd-len-pill">0 / 2800</span>
+        </div>
         <div style="display:flex;align-items:center;gap:6px;">
           <button class="btn sec sm" id="btn-save-cmd" onmousedown="event.preventDefault()" onclick="saveCmdlineManual()">Save</button>
           <button class="btn sec sm" onmousedown="event.preventDefault()" onclick="resetCmdline()">Reset</button>
@@ -753,16 +1066,115 @@
       <textarea class="preview-edit" id="cmdline-editor" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Editable boot arguments" oninput="onEditorInput()" onfocus="openEditorSheet()" onblur="onEditorBlur()"></textarea>
       <div class="meta-line">
         <span id="cmd-save-status">Synced</span>
-        <span>Full boot-args &bull; Applied on Flash iOS 27</span>
       </div>
-      <div class="loader-note">loader.efi prepends runtime args at boot: debug=0x8 [serial=3] hv_wdt_pet=1 ufs_shared_pa=0x... battery_shared_pa=0x...</div>
     </div>
   </section>
 </div>
 
+<!-- In-WebUI File Picker Modal -->
+<div class="modal-backdrop" id="fp-modal" role="dialog" aria-modal="true" aria-labelledby="fp-title" onclick="if (event.target === this) closeFilePicker()">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <span class="modal-title" id="fp-title">Select File</span>
+        <span class="pill neutral" id="fp-ext-pill">.apfs</span>
+      </div>
+      <div class="modal-head-actions">
+        <button type="button" class="icon-btn" id="fp-refresh-btn" title="Refresh files" aria-label="Refresh files" onclick="fpRefreshActive()">&#x21bb;</button>
+        <button type="button" class="icon-btn" aria-label="Close file picker" onclick="closeFilePicker()">&times;</button>
+      </div>
+    </div>
+    <div class="fp-bar">
+      <div class="fp-tabs" role="tablist" aria-label="File picker views">
+        <button type="button" role="tab" class="fp-tab active" id="fp-tab-detected" aria-selected="true" onclick="fpSwitchTab('detected')">Detected <span id="fp-scan-count"></span></button>
+        <button type="button" role="tab" class="fp-tab" id="fp-tab-browse" aria-selected="false" onclick="fpSwitchTab('browse')">Browse</button>
+      </div>
+      <input type="text" class="text-in fp-filter" id="fp-filter-in" placeholder="Filter by name or folder..." autocomplete="off" autocapitalize="off" spellcheck="false" oninput="fpOnFilterInput()">
+    </div>
+    <div class="modal-body">
+      <div id="fp-pane-detected">
+        <div class="fp-section-title">
+          <span>Detected Files</span>
+          <span id="fp-cache-note"></span>
+        </div>
+        <div class="fp-list" id="fp-detected-list">
+          <div class="fp-empty">Scanning...</div>
+        </div>
+      </div>
+
+      <div id="fp-pane-browse" style="display:none;">
+        <div class="fp-chips" id="fp-roots"></div>
+        <div class="fp-crumb">
+          <button type="button" class="btn sec sm" id="fp-up-btn" onclick="fpGoUp()">&uarr; Up</button>
+          <div class="fp-crumb-path" id="fp-current-dir">/storage/emulated/0/Download</div>
+        </div>
+        <div class="fp-list" id="fp-browse-list">
+          <div class="fp-empty">Tap Browse to load folders...</div>
+        </div>
+      </div>
+      <div class="fp-err" id="fp-err"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="fp-manual">
+        <input type="text" class="text-in" id="fp-manual-path" placeholder="/storage/emulated/0/Download/..." autocomplete="off" autocapitalize="off" spellcheck="false" onkeydown="if (event.key === 'Enter') fpApplyManual()">
+        <button type="button" class="btn primary sm" onclick="fpApplyManual()">Use</button>
+      </div>
+      <div class="action-row">
+        <button type="button" class="btn sec sm" style="width:100%;" onclick="fpUseAuto()">Use Auto-Detect</button>
+        <button type="button" class="btn sec sm" style="width:100%;" onclick="closeFilePicker()">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 2-Step Clear iOS Data Confirmation Modal -->
+<div class="modal-backdrop" id="cd-modal" role="dialog" aria-modal="true" aria-labelledby="cd-title" onclick="if (event.target === this) closeClearDataModal()">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <span class="modal-title" id="cd-title">Clear iOS Data</span>
+        <span class="pill warn" id="cd-step-pill">Step 1 of 2</span>
+      </div>
+      <button type="button" class="icon-btn" aria-label="Close" onclick="closeClearDataModal()">&times;</button>
+    </div>
+    <div class="modal-body" id="cd-step1">
+      <div class="cd-box">
+        This resets iOS <b>/private/var</b> by clearing both <code>var_store</code> superblock slot headers inside <code>userdata_gsi</code>. On the next iOS boot, a fresh empty data volume will be created.
+      </div>
+      <div class="cd-box">
+        <div class="cd-kv"><span>Erased</span><b>iOS apps, settings &amp; accounts</b></div>
+        <div class="cd-kv"><span>Userdata size</span><b id="cd-size-val">Unchanged</b></div>
+        <div class="cd-kv"><span>system.apfs</span><b>Untouched (no reflash)</b></div>
+        <div class="cd-kv"><span>dualboot.img / cmdline</span><b>Untouched</b></div>
+        <div class="cd-kv"><span>Android /data</span><b>Untouched</b></div>
+      </div>
+    </div>
+    <div class="modal-body" id="cd-step2" style="display:none;">
+      <div class="cd-box warn">
+        <b>Final Confirmation:</b> All iOS user data inside the current <span id="cd-size-val2">allocated</span> DSU userdata partition will be permanently cleared on the next boot. This cannot be undone.
+      </div>
+      <label class="cd-check">
+        <input type="checkbox" id="cd-ack" onchange="updateClearDataConfirmBtn()">
+        <span>I understand all iOS apps, settings, and accounts will be erased while keeping the exact userdata size unchanged.</span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <div class="action-row" id="cd-foot1">
+        <button type="button" class="btn danger" style="min-height:40px;" onclick="cdGoStep2()">Continue</button>
+        <button type="button" class="btn sec" style="min-height:40px;" onclick="closeClearDataModal()">Cancel</button>
+      </div>
+      <div class="action-row" id="cd-foot2" style="display:none;">
+        <button type="button" class="btn danger" id="cd-confirm-btn" style="min-height:40px;" onclick="cdExecute()" disabled>Erase iOS Data Now</button>
+        <button type="button" class="btn sec" style="min-height:40px;" onclick="closeClearDataModal()">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
-const BIN_PRIMARY = "/data/adb/modules/hakios_garnet_dualboot/system/bin/hakios-dualboot";
-const BIN_FALLBACK = "/system/bin/hakios-dualboot";
+const BIN_PRIMARY = "/data/adb/modules/hakios_garnet_dualboot/bin/hakios-dualboot";
+const BIN_FALLBACK = "/data/adb/modules/hakios_garnet_dualboot/system/bin/hakios-dualboot";
+const BIN_SYS_FALLBACK = "/system/bin/hakios-dualboot";
 let BIN = BIN_PRIMARY;
 let binResolved = false;
 
@@ -771,10 +1183,11 @@ async function resolveBin() {
   const r = await execShell(
     "if [ -x '" + BIN_PRIMARY + "' ]; then echo '" + BIN_PRIMARY + "'; " +
     "elif [ -x '" + BIN_FALLBACK + "' ]; then echo '" + BIN_FALLBACK + "'; " +
+    "elif [ -x '" + BIN_SYS_FALLBACK + "' ]; then echo '" + BIN_SYS_FALLBACK + "'; " +
     "elif [ -f '" + BIN_PRIMARY + "' ]; then echo 'sh " + BIN_PRIMARY + "'; fi"
   );
   const picked = (r.stdout || "").trim();
-  if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === "sh " + BIN_PRIMARY) {
+  if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === BIN_SYS_FALLBACK || picked === "sh " + BIN_PRIMARY) {
     BIN = picked;
     binResolved = true;
   }
@@ -796,12 +1209,12 @@ let currentPersist = false;
 let lastStatus = {};
 let statusLoaded = false;
 
-const DEFAULT_USER_CMDLINE = "bootcpu=7 cpufreq=1 ddr=2 ufs=2 launchd_unsecure_cache=1 cpus=8 buttons=1 battery=1 adsp=1 touchscreen=1 sound=4 mic=4 haptic=5 haptic_fifo=0 wifi=1 backlight=2 modem=0 gpu=1 metal=1 metal_gmem=1 metal_ubwc=1 gpu_recover=1 adreno_speed=8 fb_hz=120 adreno_hwcg=1 speaker_probe=2 metal_gmem_binning=1 wallpaper_freeze=1 metal_ccu_assert=1 metal_spike_ms=18 fb_icon_crc=0 metal_diag=10 gov_hint_pct=80 thermal=2 fb_splash_zc=1 th_clear=750 th_trip=830 metal_tile_wfi=0 modem_ab=1 modem_keep_rails=1 mem_banks=2 modem_glink_wait=10 camera=4 modem_ipa=1 metal_fps=1 cpufreq_gov_boot=1 sound_below=0 modem_glink_features=0 mic_din1=0 mic_adc_gain=0 mic_hpf=2 mic_vol=72 bt=2";
+const DEFAULT_USER_CMDLINE = "adreno_hwcg=1 adreno_speed=8 adsp=1 backlight=2 battery=1 bootcpu=7 bt=2 buttons=1 cam=5 cpufreq=1 cpufreq_gov_boot=1 cpus=8 crash_log=1 ddr=2 fb_hz=60 fb_icon_crc=0 fb_splash_zc=1 gpu=1 gpu_recover=1 haptic=5 haptic_fifo=1 ims=1 island=2556 launchd_unsecure_cache=1 mem_banks=2 membench=1 metal=1 metal_all=1 metal_ccu_assert=1 metal_diag=10 metal_fps=1 metal_gmem=1 metal_gmem_binning=1 metal_procs=cameracaptured metal_spike_ms=18 metal_tile_wfi=0 metal_ubwc=1 mic=4 mic_adc_gain=0 mic_din1=0 mic_hpf=2 mic_vol=72 modem=1 modem_diag_mmio=1 modem_dump=1 modem_glink_wait=10 modem_keep_rails=0 modem_rproc_bw=1 modem_v6=1 modem_xo=0 rd=md0 sb_pages=0 sound=4 sound_below=0 speaker_probe=2 thermal=3 torch=3 touchscreen=1 ufs=2 var_store_keychain=1 wallpaper_freeze=1 wifi=1";
 
 const HW_TOGGLES = [
-  { id: "thermal", label: "Thermal", desc: "TSENS 75/83 C governor",
+  { id: "thermal", label: "Thermal", desc: "TSENS mode 3 governor",
     masterKey: "thermal",
-    on: { thermal: "2", th_clear: "750", th_trip: "830" },
+    on: { thermal: "3" },
     off: { thermal: "0" } },
   { id: "audio", label: "Audio", desc: "ADSP, Speaker & Mic",
     masterKey: "sound",
@@ -837,8 +1250,21 @@ function dedupCmdlineTokens(tokens) {
   return keep;
 }
 
+function sortCmdlineTokens(tokens) {
+  return tokens.slice().sort((a, b) => {
+    const eqA = a.indexOf("=");
+    const eqB = b.indexOf("=");
+    const kA = (eqA > 0 ? a.slice(0, eqA) : a).toLowerCase();
+    const kB = (eqB > 0 ? b.slice(0, eqB) : b).toLowerCase();
+    if (kA < kB) return -1;
+    if (kA > kB) return 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
 function normalizeCmdline(str) {
-  return dedupCmdlineTokens(tokenizeCmdline(str)).join(" ");
+  /* Last-wins deduplication MUST run before alphabetical sorting! */
+  return sortCmdlineTokens(dedupCmdlineTokens(tokenizeCmdline(str))).join(" ");
 }
 
 function stripPersist(str) {
@@ -1176,7 +1602,42 @@ function fmtTime(sec) {
   return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
 }
 
-function sourceLabel(s) {
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function shQuote(s) {
+  return "'" + String(s == null ? "" : s).replace(/'/g, "'\\''") + "'";
+}
+
+function fmtShortDate(epochSec) {
+  const n = Number(epochSec);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  try {
+    const d = new Date(n * 1000);
+    return d.getFullYear() + "-" +
+      String(d.getMonth() + 1).padStart(2, "0") + "-" +
+      String(d.getDate()).padStart(2, "0") + " " +
+      String(d.getHours()).padStart(2, "0") + ":" +
+      String(d.getMinutes()).padStart(2, "0");
+  } catch (e) {
+    return "";
+  }
+}
+
+function sourceLabel(s, fallback) {
+  if (s === "custom") return ["Custom", "ok"];
+  if (fallback === "1") {
+    switch (s) {
+      case "missing": return ["Missing", "err"];
+      default: return ["Auto (Fallback)", "warn"];
+    }
+  }
   switch (s) {
     case "bundled": return ["Bundled", "ok"];
     case "essentials-override": return ["Essentials (Newer)", "warn"];
@@ -1207,6 +1668,8 @@ function setBusy(busy) {
     if (bBoot && bBoot.dataset.ready === "0") bBoot.disabled = true;
     const bBak = document.getElementById("btn-backup-rec");
     if (bBak && bBak.dataset.locked === "1") bBak.disabled = true;
+    const bClear = document.getElementById("btn-clear-ios-data");
+    if (bClear && bClear.dataset.ready !== "1") bClear.disabled = true;
   }
 }
 
@@ -1291,23 +1754,38 @@ function updateDeviceBanner(map) {
   const vmarket = (map.vendor_marketname || "").trim();
   const model = (map.model || "").trim();
   const brand = (map.brand || "").trim();
+  const match = (map.device_match || "").trim();
+  const spoofed = (map.device_spoofed || "").trim() === "yes";
+  const dtModel = (map.dt_model || "").trim();
+  const socModel = (map.soc_model || "").trim();
+  const socId = (map.soc_id || "").trim();
+  const socMachine = (map.soc_machine || "").trim();
+  const hwSku = (map.hw_sku || "").trim().toLowerCase();
+  const reason = (map.device_match_reason || "").trim();
   const sub = document.getElementById("device-subtitle");
   const warn = document.getElementById("device-warn-banner");
   const rawName = market || vmarket || (brand && model ? brand + " " + model : model) || dev || "Unknown device";
-  if (dev === "garnet") {
+  const hwDesc = dtModel || (socModel ? socModel + (socId ? " (soc_id=" + socId + ")" : "") : (socMachine ? socMachine + (socId ? " (soc_id=" + socId + ")" : "") : rawName));
+
+  const isGarnet = match ? match === "yes" : dev === "garnet";
+  if (isGarnet) {
     let nice = rawName;
-    if (/poco/i.test(rawName) || /23122PCD1/i.test(model)) nice = "POCO X6 5G";
-    else if (/redmi/i.test(rawName) || /2312DRA50/i.test(model)) nice = "Redmi Note 13 Pro 5G";
-    sub.textContent = nice + " \u2022 iOS 27 Dual-Boot Manager";
+    if (hwSku === "garnetp" || /poco/i.test(rawName) || /23122PCD1/i.test(model)) nice = "POCO X6 5G";
+    else if (hwSku === "xig05" || /XIG05/i.test(model)) nice = "Redmi Note 13 Pro 5G (JP)";
+    else if (/redmi/i.test(rawName) || /2312DRA50|2312CRAD3C/i.test(model)) nice = "Redmi Note 13 Pro 5G";
+    else if (spoofed || !dev || dev !== "garnet") nice = "POCO X6 5G / Redmi Note 13 Pro 5G";
+    sub.textContent = nice + (spoofed ? " (prop spoofed)" : "") + " \u2022 iOS 27 Dual-Boot Manager";
     warn.classList.remove("show");
     warn.textContent = "";
-  } else if (dev) {
-    sub.textContent = rawName + " (" + dev + ") \u2022 Unsupported";
-    warn.textContent = "Warning: Detected " + rawName + " (" + dev + "). HackiOS Garnet is only intended for POCO X6 5G / Redmi Note 13 Pro 5G (garnet). Do not flash recovery or DSU on unsupported devices.";
+  } else if (match === "no" || (!match && dev)) {
+    const label = spoofed && hwDesc ? hwDesc + " [prop=" + (dev || "?") + "]" : hwDesc + (dev && !hwDesc.toLowerCase().includes(dev.toLowerCase()) ? " (" + dev + ")" : "");
+    sub.textContent = label + " \u2022 Unsupported";
+    warn.textContent = "Warning: Detected non-Garnet hardware: " + label + (reason ? " (" + reason + ")" : "") + ". HackiOS Garnet is built only for POCO X6 5G / Redmi Note 13 Pro 5G (garnet, SM7435/parrot). Actions remain unlocked — proceed at your own risk.";
     warn.classList.add("show");
   } else {
     sub.textContent = "POCO X6 5G / Redmi Note 13 Pro 5G \u2022 iOS 27 Dual-Boot Manager";
     warn.classList.remove("show");
+    warn.textContent = "";
   }
 }
 
@@ -1322,6 +1800,19 @@ async function loadCmdline() {
     if (ed) ed.value = computeEffectiveCmdline(baseCmdline);
     renderHwToggles();
     document.getElementById("cmd-save-status").textContent = r.errno === 0 ? "Synced" : "Default";
+  }
+}
+
+function setActionReasons(reasons) {
+  const el = document.getElementById("action-reason");
+  if (!el) return;
+  const list = (reasons || []).filter(Boolean);
+  if (list.length) {
+    el.textContent = list.join(" ");
+    el.style.display = "block";
+  } else {
+    el.textContent = "";
+    el.style.display = "none";
   }
 }
 
@@ -1342,7 +1833,7 @@ function updateBootGuard() {
 
   if (staleBanner) {
     if (isOutdated && isDirty) {
-      staleBanner.textContent = "Update & flag changes pending: " + part + " does not match the updated module image or your current boot-args. Tap \"Flash iOS 27\" before booting.";
+      staleBanner.textContent = "Update & flag changes pending: " + part + " does not match the updated module image or current boot-args. Tap \"Flash iOS 27\" before booting.";
       staleBanner.className = "stale-warn show";
     } else if (isOutdated) {
       staleBanner.textContent = "Update ready: " + part + " still has an older HackiOS image. Tap \"Flash iOS 27\" to apply the updated module image before booting.";
@@ -1359,11 +1850,27 @@ function updateBootGuard() {
     }
   }
 
+  const reasons = [];
+  const bakOk = lastStatus.recovery_backup && lastStatus.recovery_backup !== "missing";
+  const imgBcbOk = lastStatus.dualboot_misc_bcb === "yes";
+  if (!bakOk) {
+    reasons.push("Flash disabled: Back up stock recovery first.");
+  } else if (!imgBcbOk) {
+    reasons.push("Flash disabled: Dual-boot image is missing or failed misc_bcb check (dualboot_misc_bcb=" + (lastStatus.dualboot_misc_bcb || "missing") + ").");
+  }
   if (bBoot) {
     const canBoot = isHakios && recBcbOk && !isOutdated && !isDirty;
     bBoot.dataset.ready = canBoot ? "1" : "0";
     if (!pollTimer) bBoot.disabled = !canBoot;
+    if (!isHakios) {
+      reasons.push("Boot disabled: Flash iOS 27 to " + part + " first (current: " + (lastStatus.recovery_mode || "unknown") + ").");
+    } else if (!recBcbOk) {
+      reasons.push("Boot disabled: " + part + " failed misc_bcb safety check (recovery_misc_bcb=" + (lastStatus.recovery_misc_bcb || "missing") + ").");
+    } else if (isOutdated || isDirty) {
+      reasons.push("Boot disabled: Tap \"Flash iOS 27\" to apply pending changes.");
+    }
   }
+  setActionReasons(reasons);
 }
 
 async function resetCmdline() {
@@ -1376,7 +1883,7 @@ async function resetCmdline() {
 
 let refreshing = false;
 
-const CACHE_KEY = "hakios_dualboot_cache_v232";
+const CACHE_KEY = "hakios_dualboot_cache_v240";
 
 function saveStatusCache(map) {
   try {
@@ -1433,25 +1940,45 @@ function applyStatusMap(map, fromCache) {
   setText(bak, bakOk ? "Locked \u00b7 " + fmtBytes(map.recovery_backup) : "Not backed up");
   bak.className = "stat-v " + (bakOk ? "ok" : "warn");
 
-  const [imgSrcTxt, imgSrcCls] = sourceLabel(map.dualboot_img_source);
+  const imgMissing = map.dualboot_missing === "1" || !map.dualboot_img || map.dualboot_img === "missing";
+  const imgFallback = map.dualboot_img_custom_missing === "1" || map.dualboot_img_fallback === "1";
+  const [imgSrcTxt, imgSrcCls] = sourceLabel(map.dualboot_img_source, imgFallback ? "1" : "0");
   setPill("img-src-pill", imgSrcTxt, imgSrcCls);
   const imgEl = document.getElementById("s-img");
-  setText(imgEl, map.dualboot_img && map.dualboot_img !== "missing" ? fmtBytes(map.dualboot_img) : "Missing");
-  imgEl.className = "stat-v " + (map.dualboot_img === "missing" ? "err" : "ok");
-  setText(document.getElementById("s-img-path"), map.dualboot_img_path && map.dualboot_img_path !== "missing" ? map.dualboot_img_path : "");
+  setText(imgEl, imgMissing ? "dualboot image not found" : fmtBytes(map.dualboot_img));
+  imgEl.className = "stat-v " + (imgMissing ? "err" : "ok");
+  setText(document.getElementById("s-img-path"), !imgMissing && map.dualboot_img_path && map.dualboot_img_path !== "missing" ? map.dualboot_img_path : "");
+  const imgPrompt = document.getElementById("s-img-prompt");
+  if (imgPrompt) imgPrompt.style.display = imgMissing ? "block" : "none";
+  const imgFbEl = document.getElementById("s-img-fallback");
+  if (imgFbEl) imgFbEl.style.display = imgFallback ? "block" : "none";
+  const btnPickImg = document.getElementById("btn-pick-img");
+  if (btnPickImg) setText(btnPickImg, imgMissing ? "Choose File" : "Choose Another");
+  const btnResetImg = document.getElementById("btn-reset-img");
+  if (btnResetImg) btnResetImg.style.display = map.dualboot_img_custom ? "" : "none";
 
-  const [sysSrcTxt, sysSrcCls] = sourceLabel(map.system_img_source);
+  const sysMissing = map.system_missing === "1" || !map.system_apfs || map.system_apfs === "missing";
+  const sysFallback = map.system_img_custom_missing === "1" || map.system_img_fallback === "1";
+  const [sysSrcTxt, sysSrcCls] = sourceLabel(map.system_img_source, sysFallback ? "1" : "0");
   setPill("sys-src-pill", sysSrcTxt, sysSrcCls);
   const sysEl = document.getElementById("s-sys");
-  if (map.system_apfs && map.system_apfs !== "missing") {
+  if (!sysMissing) {
     const kind = (map.system_img_kind || "apfs").toUpperCase();
     setText(sysEl, fmtBytes(map.system_apfs) + " (" + kind + ")");
     sysEl.className = "stat-v " + (kind === "APFS" ? "ok" : "warn");
   } else {
-    setText(sysEl, "Not found");
-    sysEl.className = "stat-v warn";
+    setText(sysEl, "system.apfs not found");
+    sysEl.className = "stat-v err";
   }
-  setText(document.getElementById("s-sys-path"), map.system_img_path && map.system_img_path !== "missing" ? map.system_img_path : "");
+  setText(document.getElementById("s-sys-path"), !sysMissing && map.system_img_path && map.system_img_path !== "missing" ? map.system_img_path : "");
+  const sysPrompt = document.getElementById("s-sys-prompt");
+  if (sysPrompt) sysPrompt.style.display = sysMissing ? "block" : "none";
+  const sysFbEl = document.getElementById("s-sys-fallback");
+  if (sysFbEl) sysFbEl.style.display = sysFallback ? "block" : "none";
+  const btnPickSys = document.getElementById("btn-pick-sys");
+  if (btnPickSys) setText(btnPickSys, sysMissing ? "Choose File" : "Choose Another");
+  const btnResetSys = document.getElementById("btn-reset-sys");
+  if (btnResetSys) btnResetSys.style.display = map.system_img_custom ? "" : "none";
 
   const imgBcbOk = map.dualboot_misc_bcb === "yes";
   const recBcbOk = map.recovery_misc_bcb === "yes";
@@ -1469,8 +1996,9 @@ function applyStatusMap(map, fromCache) {
   }
 
   const dsuEl = document.getElementById("s-dsu");
+  const dsuLow = (map.dsu || "").toLowerCase();
   setText(dsuEl, map.dsu || "Unknown");
-  dsuEl.className = "stat-v mono " + ((map.dsu || "").includes("installed") ? "ok" : "warn");
+  dsuEl.className = "stat-v mono " + ((dsuLow.includes("installed") || dsuLow.includes("running")) ? "ok" : "warn");
 
   lastStatus = map;
   if (!fromCache) {
@@ -1502,6 +2030,35 @@ function applyStatusMap(map, fromCache) {
   const hasLegacy = map.boot_b_legacy === "yes";
   document.getElementById("legacy-bootb-box").classList.toggle("show", hasLegacy);
   document.getElementById("btn-restore-bootb").style.display = hasLegacy ? "" : "none";
+
+  const bClear = document.getElementById("btn-clear-ios-data");
+  const clearNote = document.getElementById("clear-data-note");
+  const canClear = map.dsu_can_clear_data === "1";
+  if (bClear) {
+    bClear.dataset.ready = canClear ? "1" : "0";
+    if (!pollTimer) bClear.disabled = !canClear;
+  }
+  if (clearNote) {
+    if (canClear) {
+      const szTxt = map.dsu_userdata_bytes && Number(map.dsu_userdata_bytes) > 0
+        ? fmtBytes(map.dsu_userdata_bytes) : (map.userdata_gb || "?") + " GB";
+      setText(clearNote, "Current DSU userdata allocation: " + szTxt + " (size stays unchanged).");
+      clearNote.className = "note";
+      clearNote.style.display = "block";
+    } else if (dsuLow.includes("running")) {
+      setText(clearNote, "Unavailable while DSU is booted.");
+      clearNote.className = "note warn";
+      clearNote.style.display = "block";
+    } else if (dsuLow.includes("installed")) {
+      setText(clearNote, "Enable persistence and reinstall DSU (>= 128 MiB userdata) to use Clear iOS Data.");
+      clearNote.className = "note";
+      clearNote.style.display = "block";
+    } else {
+      setText(clearNote, "No DSU installation detected.");
+      clearNote.className = "note";
+      clearNote.style.display = "block";
+    }
+  }
 }
 
 function parseKv(text) {
@@ -1521,13 +2078,14 @@ async function runStatusSingleShot() {
   const cmd =
     "if [ -x '" + BIN_PRIMARY + "' ]; then echo '__BIN__=" + BIN_PRIMARY + "'; '" + BIN_PRIMARY + "' status; " +
     "elif [ -x '" + BIN_FALLBACK + "' ]; then echo '__BIN__=" + BIN_FALLBACK + "'; '" + BIN_FALLBACK + "' status; " +
+    "elif [ -x '" + BIN_SYS_FALLBACK + "' ]; then echo '__BIN__=" + BIN_SYS_FALLBACK + "'; '" + BIN_SYS_FALLBACK + "' status; " +
     "elif [ -f '" + BIN_PRIMARY + "' ]; then echo '__BIN__=sh " + BIN_PRIMARY + "'; sh '" + BIN_PRIMARY + "' status; " +
     "else echo 'ERROR: hakios-dualboot not found' >&2; exit 1; fi";
   const r = await execShell(cmd);
   const lines = (r.stdout || "").split("\n");
   if (lines.length && lines[0].startsWith("__BIN__=")) {
     const picked = lines[0].slice(8).trim();
-    if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === "sh " + BIN_PRIMARY) {
+    if (picked === BIN_PRIMARY || picked === BIN_FALLBACK || picked === BIN_SYS_FALLBACK || picked === "sh " + BIN_PRIMARY) {
       BIN = picked;
       binResolved = true;
     }
@@ -1571,7 +2129,9 @@ async function refresh() {
   const r = await runStatusSingleShot();
   const raw = ((r.stdout || "") + "\n" + (r.stderr || "")).trim();
   if (r.errno !== 0 && !raw.includes("recovery_mode=")) {
-    setLog("Refresh failed: " + (raw || "Unable to read status."));
+    const msg = "Status error: " + (raw || "Unable to read status.");
+    setLog(msg);
+    setActionReasons([msg]);
     setPill("bcb-pill", "Status Error", "err");
     return false;
   }
@@ -1665,6 +2225,521 @@ function copyLog() {
 }
 
 function clearLog() { setLog("Ready."); }
+
+/* ---- In-WebUI File Picker (system.apfs / dualboot.img) ---- */
+const FP_MAX_ROWS = 150;
+const fpMemCache = { detected: {}, dirs: {} };
+let fpFilterTimer = null;
+let fpReqSeq = 0;
+let fpState = {
+  kind: "system",
+  ext: ".apfs",
+  tab: "detected",
+  currentDir: "/storage/emulated/0/Download",
+  parentDir: "",
+  activePath: "",
+  customPath: "",
+  filter: "",
+  showAllDetected: false,
+  showAllBrowse: false,
+  detectedFiles: [],
+  browseRoots: [],
+  browseDirs: [],
+  browseFiles: [],
+  browseLoaded: false
+};
+
+function fpSetError(msg) {
+  const el = document.getElementById("fp-err");
+  if (!el) return;
+  if (msg) {
+    el.textContent = msg;
+    el.classList.add("show");
+  } else {
+    el.textContent = "";
+    el.classList.remove("show");
+  }
+}
+
+function fpInvalidateCache(kind) {
+  if (kind) {
+    delete fpMemCache.detected[kind];
+    Object.keys(fpMemCache.dirs).forEach((k) => {
+      if (k.startsWith(kind + ":")) delete fpMemCache.dirs[k];
+    });
+  } else {
+    fpMemCache.detected = {};
+    fpMemCache.dirs = {};
+  }
+}
+
+function syncModalBodyClass() {
+  const fpOpen = document.getElementById("fp-modal")?.classList.contains("open");
+  const cdOpen = document.getElementById("cd-modal")?.classList.contains("open");
+  document.body.classList.toggle("modal-open", !!(fpOpen || cdOpen));
+}
+
+function buildPickerRow(opts) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "fp-row" + (opts.active ? " active" : "");
+  const main = document.createElement("div");
+  main.className = "fp-row-main";
+  const ico = document.createElement("span");
+  ico.className = "fp-ico";
+  ico.textContent = opts.icon || "\uD83D\uDCC4";
+  const txt = document.createElement("div");
+  txt.className = "fp-text";
+  const nm = document.createElement("div");
+  nm.className = "fp-name";
+  nm.textContent = opts.name || "";
+  txt.appendChild(nm);
+  if (opts.meta) {
+    const mt = document.createElement("div");
+    mt.className = "fp-meta";
+    mt.textContent = opts.meta;
+    txt.appendChild(mt);
+  }
+  main.append(ico, txt);
+  btn.appendChild(main);
+  if (opts.active) {
+    const badge = document.createElement("span");
+    badge.className = "pill ok";
+    badge.textContent = "Active";
+    btn.appendChild(badge);
+  } else if (opts.badge) {
+    const badge = document.createElement("span");
+    badge.className = "pill neutral";
+    badge.textContent = opts.badge;
+    btn.appendChild(badge);
+  }
+  btn.onclick = opts.onClick;
+  return btn;
+}
+
+function fpRenderDetected() {
+  const listEl = document.getElementById("fp-detected-list");
+  const cntEl = document.getElementById("fp-scan-count");
+  if (!listEl) return;
+  const all = fpState.detectedFiles || [];
+  setText(cntEl, all.length ? "(" + all.length + ")" : "");
+  const q = fpState.filter;
+  const files = q
+    ? all.filter((f) => ((f.name || "") + " " + (f.rel || f.path || "")).toLowerCase().includes(q))
+    : all;
+  const frag = document.createDocumentFragment();
+  if (!files.length) {
+    const empty = document.createElement("div");
+    empty.className = "fp-empty";
+    empty.textContent = q
+      ? "No detected " + fpState.ext + " files match \"" + q + "\"."
+      : "No " + fpState.ext + " files detected in Download/. Tap Browse or enter a path below.";
+    frag.appendChild(empty);
+  } else {
+    const limit = fpState.showAllDetected ? files.length : Math.min(files.length, FP_MAX_ROWS);
+    for (let i = 0; i < limit; i++) {
+      const f = files[i];
+      const dt = fmtShortDate(f.mtime);
+      const meta = (f.rel || f.path) + " \u00b7 " + fmtBytes(f.size) + (dt ? " \u00b7 " + dt : "");
+      frag.appendChild(buildPickerRow({
+        icon: "\uD83D\uDCBE",
+        name: f.name,
+        meta,
+        active: !!fpState.activePath && f.path === fpState.activePath,
+        onClick: () => fpSelectFile(f.path)
+      }));
+    }
+    if (files.length > limit) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "btn sec sm fp-more-btn";
+      more.textContent = "Show all " + files.length + " files";
+      more.onclick = () => { fpState.showAllDetected = true; fpRenderDetected(); };
+      frag.appendChild(more);
+    }
+  }
+  listEl.innerHTML = "";
+  listEl.appendChild(frag);
+}
+
+function fpRenderBrowse() {
+  const listEl = document.getElementById("fp-browse-list");
+  const rootsEl = document.getElementById("fp-roots");
+  const crumbEl = document.getElementById("fp-current-dir");
+  const upBtn = document.getElementById("fp-up-btn");
+  setText(crumbEl, fpState.currentDir);
+  if (upBtn) upBtn.disabled = !fpState.parentDir;
+
+  if (rootsEl) {
+    const rfrag = document.createDocumentFragment();
+    for (const rt of (fpState.browseRoots || [])) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "fp-chip" + (rt.path === fpState.currentDir ? " active" : "");
+      chip.textContent = rt.label;
+      chip.onclick = () => fpBrowse(rt.path);
+      rfrag.appendChild(chip);
+    }
+    rootsEl.innerHTML = "";
+    rootsEl.appendChild(rfrag);
+  }
+
+  if (!listEl) return;
+  const q = fpState.filter;
+  const dirs = q ? (fpState.browseDirs || []).filter((d) => (d.name || "").toLowerCase().includes(q)) : (fpState.browseDirs || []);
+  const files = q ? (fpState.browseFiles || []).filter((f) => (f.name || "").toLowerCase().includes(q)) : (fpState.browseFiles || []);
+  const total = dirs.length + files.length;
+  const frag = document.createDocumentFragment();
+  if (!total) {
+    const empty = document.createElement("div");
+    empty.className = "fp-empty";
+    empty.textContent = q
+      ? "No folders or " + fpState.ext + " files match \"" + q + "\"."
+      : "No subfolders or " + fpState.ext + " files in this folder.";
+    frag.appendChild(empty);
+  } else {
+    const maxItems = fpState.showAllBrowse ? total : Math.min(total, FP_MAX_ROWS);
+    let shown = 0;
+    for (let i = 0; i < dirs.length && shown < maxItems; i++, shown++) {
+      const d = dirs[i];
+      frag.appendChild(buildPickerRow({
+        icon: "\uD83D\uDCC1",
+        name: d.name,
+        meta: "",
+        badge: "Open",
+        onClick: () => fpBrowse(d.path)
+      }));
+    }
+    for (let i = 0; i < files.length && shown < maxItems; i++, shown++) {
+      const f = files[i];
+      const dt = fmtShortDate(f.mtime);
+      const meta = fmtBytes(f.size) + (dt ? " \u00b7 " + dt : "");
+      frag.appendChild(buildPickerRow({
+        icon: "\uD83D\uDCBE",
+        name: f.name,
+        meta,
+        active: !!fpState.activePath && f.path === fpState.activePath,
+        onClick: () => fpSelectFile(f.path)
+      }));
+    }
+    if (total > shown) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "btn sec sm fp-more-btn";
+      more.textContent = "Show all " + total + " items";
+      more.onclick = () => { fpState.showAllBrowse = true; fpRenderBrowse(); };
+      frag.appendChild(more);
+    }
+  }
+  listEl.innerHTML = "";
+  listEl.appendChild(frag);
+}
+
+function fpSwitchTab(tab) {
+  fpState.tab = tab === "browse" ? "browse" : "detected";
+  const isDet = fpState.tab === "detected";
+  const tDet = document.getElementById("fp-tab-detected");
+  const tBrw = document.getElementById("fp-tab-browse");
+  const pDet = document.getElementById("fp-pane-detected");
+  const pBrw = document.getElementById("fp-pane-browse");
+  if (tDet) { tDet.classList.toggle("active", isDet); tDet.setAttribute("aria-selected", String(isDet)); }
+  if (tBrw) { tBrw.classList.toggle("active", !isDet); tBrw.setAttribute("aria-selected", String(!isDet)); }
+  if (pDet) pDet.style.display = isDet ? "" : "none";
+  if (pBrw) pBrw.style.display = isDet ? "none" : "";
+  fpSetError("");
+  if (!isDet && !fpState.browseLoaded) {
+    fpBrowse(fpState.currentDir);
+  }
+}
+
+function fpOnFilterInput() {
+  if (fpFilterTimer) clearTimeout(fpFilterTimer);
+  fpFilterTimer = setTimeout(() => {
+    const inp = document.getElementById("fp-filter-in");
+    fpState.filter = inp ? inp.value.trim().toLowerCase() : "";
+    fpState.showAllDetected = false;
+    fpState.showAllBrowse = false;
+    if (fpState.tab === "detected") fpRenderDetected();
+    else fpRenderBrowse();
+  }, 120);
+}
+
+function fpRefreshActive() {
+  if (fpState.tab === "detected") {
+    fpLoadDetected(true);
+  } else {
+    fpBrowse(fpState.currentDir, true);
+  }
+}
+
+function openFilePicker(kind) {
+  if (pollTimer) return;
+  const isSys = kind === "system";
+  fpState.kind = isSys ? "system" : "dualboot";
+  fpState.ext = isSys ? ".apfs" : ".img";
+  fpState.tab = "detected";
+  fpState.currentDir = "/storage/emulated/0/Download";
+  fpState.parentDir = "";
+  fpState.filter = "";
+  fpState.showAllDetected = false;
+  fpState.showAllBrowse = false;
+  fpState.browseLoaded = false;
+  fpState.browseDirs = [];
+  fpState.browseFiles = [];
+  fpState.browseRoots = [];
+  fpSetError("");
+  setText(document.getElementById("fp-title"), isSys ? "Select system.apfs" : "Select dualboot.img");
+  setPill("fp-ext-pill", fpState.ext, "neutral");
+  const filterIn = document.getElementById("fp-filter-in");
+  if (filterIn) filterIn.value = "";
+  const manual = document.getElementById("fp-manual-path");
+  if (manual) {
+    manual.value = "";
+    manual.placeholder = "/storage/emulated/0/Download/..." + fpState.ext;
+  }
+  const tDet = document.getElementById("fp-tab-detected");
+  const tBrw = document.getElementById("fp-tab-browse");
+  const pDet = document.getElementById("fp-pane-detected");
+  const pBrw = document.getElementById("fp-pane-browse");
+  if (tDet) { tDet.classList.add("active"); tDet.setAttribute("aria-selected", "true"); }
+  if (tBrw) { tBrw.classList.remove("active"); tBrw.setAttribute("aria-selected", "false"); }
+  if (pDet) pDet.style.display = "";
+  if (pBrw) pBrw.style.display = "none";
+  setText(document.getElementById("fp-cache-note"), "");
+
+  // Paint immediately from in-memory cache if available, then open modal BEFORE any shell call.
+  const mem = fpMemCache.detected[fpState.kind];
+  if (mem) {
+    fpState.activePath = mem.active_path || "";
+    fpState.customPath = mem.custom_path || "";
+    fpState.detectedFiles = Array.isArray(mem.files) ? mem.files : [];
+    setText(document.getElementById("fp-cache-note"), "Cached");
+    fpRenderDetected();
+  } else {
+    fpState.detectedFiles = [];
+    setText(document.getElementById("fp-scan-count"), "");
+    const detList = document.getElementById("fp-detected-list");
+    if (detList) detList.innerHTML = "<div class=\"fp-empty\">Scanning Download/ &amp; subfolders...</div>";
+  }
+  document.getElementById("fp-modal").classList.add("open");
+  syncModalBodyClass();
+  // Lazy-load: fetch Detected only (Browse loads when the user taps the Browse tab).
+  if (!mem) {
+    fpLoadDetected(false);
+  }
+}
+
+function closeFilePicker() {
+  if (fpFilterTimer) { clearTimeout(fpFilterTimer); fpFilterTimer = null; }
+  fpReqSeq++;
+  const m = document.getElementById("fp-modal");
+  if (m) m.classList.remove("open");
+  fpSetError("");
+  syncModalBodyClass();
+}
+
+async function fpLoadDetected(forceRefresh) {
+  const listEl = document.getElementById("fp-detected-list");
+  const rbtn = document.getElementById("fp-refresh-btn");
+  if (!listEl) return;
+  const seq = ++fpReqSeq;
+  if (rbtn) rbtn.classList.add("spinning");
+  setText(document.getElementById("fp-cache-note"), forceRefresh ? "Refreshing..." : "Scanning...");
+  try {
+    const cmd = "find-assets " + shQuote(fpState.kind) + (forceRefresh ? " --refresh" : "");
+    const r = await runBin(cmd);
+    if (seq !== fpReqSeq) return;
+    if (r.errno !== 0) {
+      listEl.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "fp-empty";
+      empty.textContent = (r.stderr || r.stdout || "Scan failed.").trim();
+      listEl.appendChild(empty);
+      setText(document.getElementById("fp-cache-note"), "");
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse((r.stdout || "").trim());
+    } catch (e) {
+      listEl.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "fp-empty";
+      empty.textContent = "Failed to parse detected files list.";
+      listEl.appendChild(empty);
+      setText(document.getElementById("fp-cache-note"), "");
+      return;
+    }
+    fpMemCache.detected[fpState.kind] = data;
+    fpState.activePath = data.active_path || "";
+    fpState.customPath = data.custom_path || "";
+    fpState.detectedFiles = Array.isArray(data.files) ? data.files : [];
+    fpState.showAllDetected = false;
+    setText(document.getElementById("fp-cache-note"), data.cached ? "Cached" : "Updated");
+    fpRenderDetected();
+  } finally {
+    if (rbtn && seq === fpReqSeq) rbtn.classList.remove("spinning");
+  }
+}
+
+async function fpBrowse(dir, forceRefresh) {
+  const listEl = document.getElementById("fp-browse-list");
+  const rbtn = document.getElementById("fp-refresh-btn");
+  fpSetError("");
+  const target = dir || "/storage/emulated/0/Download";
+  const ckey = fpState.kind + ":" + target;
+  if (!forceRefresh && fpMemCache.dirs[ckey]) {
+    const data = fpMemCache.dirs[ckey];
+    fpState.currentDir = data.current_dir || target;
+    fpState.parentDir = data.parent_dir || "";
+    fpState.activePath = data.active_path || fpState.activePath;
+    fpState.customPath = data.custom_path || "";
+    fpState.browseRoots = Array.isArray(data.roots) ? data.roots : [];
+    fpState.browseDirs = Array.isArray(data.dirs) ? data.dirs : [];
+    fpState.browseFiles = Array.isArray(data.files) ? data.files : [];
+    fpState.showAllBrowse = false;
+    fpState.browseLoaded = true;
+    fpRenderBrowse();
+    return;
+  }
+  const seq = ++fpReqSeq;
+  if (rbtn) rbtn.classList.add("spinning");
+  if (listEl) listEl.innerHTML = "<div class=\"fp-empty\">Loading folder...</div>";
+  try {
+    const r = await runBin("list-files " + shQuote(fpState.kind) + " " + shQuote(target));
+    if (seq !== fpReqSeq) return;
+    if (r.errno !== 0) {
+      fpSetError((r.stderr || r.stdout || "Unable to open folder.").trim());
+      if (listEl) listEl.innerHTML = "<div class=\"fp-empty\">Unable to open folder.</div>";
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse((r.stdout || "").trim());
+    } catch (e) {
+      fpSetError("Failed to parse directory listing.");
+      return;
+    }
+    fpMemCache.dirs[ckey] = data;
+    if (data.current_dir && data.current_dir !== target) {
+      fpMemCache.dirs[fpState.kind + ":" + data.current_dir] = data;
+    }
+    fpState.currentDir = data.current_dir || target;
+    fpState.parentDir = data.parent_dir || "";
+    fpState.activePath = data.active_path || fpState.activePath;
+    fpState.customPath = data.custom_path || "";
+    fpState.browseRoots = Array.isArray(data.roots) ? data.roots : [];
+    fpState.browseDirs = Array.isArray(data.dirs) ? data.dirs : [];
+    fpState.browseFiles = Array.isArray(data.files) ? data.files : [];
+    fpState.showAllBrowse = false;
+    fpState.browseLoaded = true;
+    fpRenderBrowse();
+  } finally {
+    if (rbtn && seq === fpReqSeq) rbtn.classList.remove("spinning");
+  }
+}
+
+function fpGoUp() {
+  if (fpState.parentDir) fpBrowse(fpState.parentDir);
+}
+
+async function fpSelectFile(path) {
+  fpSetError("");
+  const r = await runBin("set-asset " + shQuote(fpState.kind) + " " + shQuote(path));
+  if (r.errno !== 0) {
+    fpSetError((r.stderr || r.stdout || "Selection rejected.").trim());
+    return;
+  }
+  fpInvalidateCache(fpState.kind);
+  closeFilePicker();
+  setLog("Selected " + (fpState.kind === "system" ? "system.apfs" : "dualboot.img") + ": " + path);
+  await refresh();
+}
+
+function fpApplyManual() {
+  const inp = document.getElementById("fp-manual-path");
+  const val = inp ? inp.value.trim() : "";
+  if (!val) {
+    fpSetError("Enter an absolute file path ending in " + fpState.ext + ".");
+    return;
+  }
+  fpSelectFile(val);
+}
+
+async function fpUseAuto() {
+  fpInvalidateCache(fpState.kind);
+  await resetAsset(fpState.kind);
+  closeFilePicker();
+}
+
+async function resetAsset(kind) {
+  const k = kind === "system" ? "system" : "dualboot";
+  const r = await runBin("clear-asset " + shQuote(k));
+  if (r.errno !== 0) {
+    setLog((r.stderr || r.stdout || "Failed to reset asset selection.").trim());
+    return;
+  }
+  fpInvalidateCache(k);
+  setLog("Reverted " + (k === "system" ? "system.apfs" : "dualboot.img") + " to auto-detect.");
+  await refresh();
+}
+
+/* ---- 2-Step Clear iOS Data Modal ---- */
+function openClearDataModal() {
+  if (pollTimer || lastStatus.dsu_can_clear_data !== "1") return;
+  const szTxt = lastStatus.dsu_userdata_bytes && Number(lastStatus.dsu_userdata_bytes) > 0
+    ? fmtBytes(lastStatus.dsu_userdata_bytes) + " (unchanged)"
+    : ((lastStatus.userdata_gb || "?") + " GB (unchanged)");
+  setText(document.getElementById("cd-size-val"), szTxt);
+  setText(document.getElementById("cd-size-val2"), szTxt);
+  setPill("cd-step-pill", "Step 1 of 2", "warn");
+  document.getElementById("cd-step1").style.display = "";
+  document.getElementById("cd-step2").style.display = "none";
+  document.getElementById("cd-foot1").style.display = "";
+  document.getElementById("cd-foot2").style.display = "none";
+  const ack = document.getElementById("cd-ack");
+  if (ack) ack.checked = false;
+  updateClearDataConfirmBtn();
+  document.getElementById("cd-modal").classList.add("open");
+  syncModalBodyClass();
+}
+
+function closeClearDataModal() {
+  const m = document.getElementById("cd-modal");
+  if (m) m.classList.remove("open");
+  syncModalBodyClass();
+}
+
+function cdGoStep2() {
+  setPill("cd-step-pill", "Step 2 of 2", "err");
+  document.getElementById("cd-step1").style.display = "none";
+  document.getElementById("cd-step2").style.display = "";
+  document.getElementById("cd-foot1").style.display = "none";
+  document.getElementById("cd-foot2").style.display = "";
+  const ack = document.getElementById("cd-ack");
+  if (ack) ack.checked = false;
+  updateClearDataConfirmBtn();
+}
+
+function updateClearDataConfirmBtn() {
+  const ack = document.getElementById("cd-ack");
+  const btn = document.getElementById("cd-confirm-btn");
+  if (btn) btn.disabled = !(ack && ack.checked);
+}
+
+function cdExecute() {
+  const ack = document.getElementById("cd-ack");
+  if (!(ack && ack.checked)) return;
+  closeClearDataModal();
+  startTask("clear-ios-data");
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    closeFilePicker();
+    closeClearDataModal();
+  }
+});
 
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", syncViewportVars);

@@ -173,10 +173,106 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_
 	}
 	return false;
 }
+static bool gpr_mode, fs19xx_mode;
+static uint32_t last_tdm_nslots, last_tdm_slot_width, last_tdm_slot_mask, last_tdm_bit_width, last_tdm_dma_align, last_cnv_bits;
+static uint32_t last_prm_clk_hz;
+static bool fail_first_tdm_cfg;
+static unsigned tdm_cfg_attempts;
 void hakios_adsp_apr_events(hakios_apr_events_t handler __unused) { }
-bool hakios_adsp_is_gpr(void) { return false; }
-bool hakios_adsp_gpr(uint32_t s __unused, uint32_t d __unused, uint32_t t __unused, uint32_t o __unused,
-    const void *p __unused, uint32_t l __unused, uint32_t m __unused, struct hakios_apr_answer *a __unused) { return false; }
+bool hakios_adsp_is_gpr(void) { return gpr_mode; }
+bool
+hakios_adsp_gpr(uint32_t s __unused, uint32_t d __unused, uint32_t t __unused, uint32_t o,
+    const void *p, uint32_t l, uint32_t m __unused, struct hakios_apr_answer *a)
+{
+	if (!gpr_mode) {
+		return false;
+	}
+	if (a != NULL) {
+		memset(a, 0, sizeof(*a));
+	}
+	if (o == AR_APM_CMD_SHARED_MEM_MAP) {
+		if (a != NULL) {
+			a->opcode = AR_APM_CMD_RSP_SHARED_MEM_MAP;
+			a->length = 4;
+			a->words[0] = 0x12345678u;
+		}
+		return true;
+	}
+	if (o == AR_PRM_CMD_REQUEST_HW_RSC) {
+		if (p != NULL && l >= 44) {
+			const uint8_t *b = p;
+			uint32_t pid;
+
+			memcpy(&pid, b + 20, 4);
+			if (pid == AR_PARAM_ID_RSC_AUDIO_HW_CLK) {
+				memcpy(&last_prm_clk_hz, b + 40, 4);
+			}
+		}
+		if (a != NULL) {
+			a->opcode = AR_PRM_CMD_RSP_REQUEST_HW_RSC;
+			a->length = 8;
+			a->words[1] = 0;
+		}
+		return true;
+	}
+	if (o == AR_PRM_CMD_RELEASE_HW_RSC) {
+		if (a != NULL) {
+			a->opcode = AR_PRM_CMD_RSP_RELEASE_HW_RSC;
+			a->length = 8;
+			a->words[1] = 0;
+		}
+		return true;
+	}
+	if (o == AR_APM_CMD_SET_CFG && p != NULL && l >= 32) {
+		const uint8_t *b = p;
+		uint32_t pid;
+
+		memcpy(&pid, b + 20, 4);
+		if (pid == AR_APM_PARAM_TDM_INTF_CFG && l >= 104) {
+			tdm_cfg_attempts++;
+			if (fail_first_tdm_cfg && tdm_cfg_attempts == 1) {
+				if (a != NULL) {
+					a->opcode = AR_GPR_BASIC_RSP_RESULT;
+					a->length = 8;
+					a->words[0] = o;
+					a->words[1] = 2u; /* ADSP_EBADPARAM */
+				}
+				return true;
+			}
+			/* hdr (16) + p_intf (16) = 32; slot_mask at +12=44, nslots +16=48, slot_width +18=50 */
+			memcpy(&last_tdm_slot_mask, b + 44, 4);
+			{
+				uint16_t ns, sw, bw;
+
+				memcpy(&ns, b + 48, 2);
+				memcpy(&sw, b + 50, 2);
+				memcpy(&bw, b + 84, 2);
+				last_tdm_nslots = ns;
+				last_tdm_slot_width = sw;
+				last_tdm_bit_width = bw;
+			}
+			/* p_align starts at 16 (hdr) + 48 (intf) + 32 (mf) + 24 (fs) = 120; dma_align at +16 = 136 */
+			if (l >= 140) {
+				memcpy(&last_tdm_dma_align, b + 136, 4);
+			}
+		} else if (pid == AR_APM_PARAM_PCM_OUTPUT && l >= 100) {
+			/* cnv block starts after hdr (16) + dec block (52) = 68; bits_per_sample at offset 68 + 16 + 16 = 100 */
+			uint16_t cnv_bw;
+
+			if (l >= 102) {
+				memcpy(&cnv_bw, b + 100, 2);
+				last_cnv_bits = cnv_bw;
+			}
+		}
+	}
+	if (a != NULL) {
+		a->opcode = AR_GPR_BASIC_RSP_RESULT;
+		a->length = 8;
+		a->words[0] = o;
+		a->words[1] = 0;
+	}
+	return true;
+}
 void hakios_adsp_gpr_events(hakios_gpr_events_t handler __unused) { }
 const uint8_t *hakios_adsp_fw_file(const char *name __unused, uint64_t *size __unused) { return NULL; }
 void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) { }
@@ -187,6 +283,9 @@ void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) {
 static volatile bool start_held, in_guard, speakers_play;
 static volatile unsigned speaker_stops;
 static volatile uint32_t least_asked = UINT32_MAX;
+void hakios_speaker_set_format(uint32_t rate_hz __unused, uint32_t bclk_hz __unused) { }
+void hakios_speaker_set_fsm(const uint8_t *fsm __unused, uint64_t size __unused) { }
+bool hakios_speaker_is_fs19xx(void) { return fs19xx_mode; }
 bool hakios_speaker_prepare(const uint8_t *acf __unused, uint64_t size __unused) { return false; }
 bool
 hakios_speaker_start(void)
@@ -206,6 +305,7 @@ hakios_speaker_volume(uint32_t level_below, uint32_t step_ms __unused)
 }
 bool hakios_speaker_healthy(void) { return speakers_play; }
 void hakios_speaker_stop(void) { speaker_stops++; }
+bool hakios_speaker_voice_route(bool active __unused, bool speakerphone __unused) { return true; }
 void hakios_speaker_quiesce(void) { }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
@@ -835,6 +935,51 @@ far_under_and_darwin_under_that(void)
 	pthread_join(thread, NULL);
 }
 
+static void
+fs19xx_tdm_4x16(void)
+{
+	/* Verify FS19xx selects 96 kHz 4x16b TDM (6.144 MHz BCLK, slot_width=16, bit_width=16, lane_mask=2)
+	 * while AW88261 keeps 96 kHz 4x32b TDM (12.288 MHz BCLK, slot_width=32, bit_width=32, lane_mask=2).
+	 */
+	gpr_mode = true;
+	board = "garnet";
+	CHECK(hakios_board()->speaker.sound_lpaif == 3u && hakios_board()->speaker.sound_clock_id == 0x208u,
+	    "garnet speaker cfg: lpaif=%u clk=%#x", hakios_board()->speaker.sound_lpaif, hakios_board()->speaker.sound_clock_id);
+	/* AW88261 path */
+	gpr_fs19xx = false;
+	fs19xx_mode = false;
+	fail_first_tdm_cfg = false;
+	tdm_cfg_attempts = 0;
+	CHECK(gpr_afe_on(), "aw gpr_afe_on");
+	CHECK(last_prm_clk_hz == 12288000u, "aw bclk=%u", last_prm_clk_hz);
+	CHECK(gpr_stream_on(), "aw gpr_stream_on");
+	CHECK(last_tdm_nslots == 4u && last_tdm_slot_width == 32u && last_tdm_bit_width == 32u &&
+	    last_tdm_slot_mask == 3u && last_tdm_dma_align == 2u,
+	    "aw tdm: n=%u sw=%u bw=%u m=%u al=%u", last_tdm_nslots, last_tdm_slot_width, last_tdm_bit_width,
+	    last_tdm_slot_mask, last_tdm_dma_align);
+	gpr_stream_off();
+	gpr_afe_off();
+	/* FS1945 path (also forces retry on first try so wr_cfg_done is exercised) */
+	gpr_fs19xx = true;
+	fs19xx_mode = true;
+	fail_first_tdm_cfg = true;
+	tdm_cfg_attempts = 0;
+	last_tdm_dma_align = 99u;
+	CHECK(gpr_afe_on(), "fs gpr_afe_on");
+	CHECK(last_prm_clk_hz == 6144000u, "fs bclk=%u", last_prm_clk_hz);
+	CHECK(gpr_stream_on(), "fs gpr_stream_on");
+	CHECK(tdm_cfg_attempts == 2u, "fs retry count=%u", tdm_cfg_attempts);
+	CHECK(last_tdm_nslots == 4u && last_tdm_slot_width == 16u && last_tdm_bit_width == 16u &&
+	    last_tdm_slot_mask == 3u && last_tdm_dma_align == 2u,
+	    "fs tdm: n=%u sw=%u bw=%u m=%u al=%u", last_tdm_nslots, last_tdm_slot_width, last_tdm_bit_width,
+	    last_tdm_slot_mask, last_tdm_dma_align);
+	gpr_stream_off();
+	gpr_afe_off();
+	gpr_mode = false;
+	gpr_fs19xx = false;
+	fs19xx_mode = false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -853,6 +998,7 @@ main(int argc, char **argv)
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
+		{ "fs19xx_tdm_4x16", fs19xx_tdm_4x16, 1 },
 	};
 	char name[64];
 	const char *colon;

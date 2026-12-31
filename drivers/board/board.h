@@ -55,8 +55,11 @@ enum {
 	HAKIOS_HAS_HAPTIC_AW86927  = 1u << 8,   /* an Awinic AW86927 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* Qualcomm PMIC HV-Haptics over SPMI (board/haptic.c) */
 	HAKIOS_HAS_TORCH_PM8350C   = 1u << 9,   /* the flash LED module of a PM8350C (board/torch.c) */
+	HAKIOS_HAS_TORCH_PM6150L   = 1u << 26,  /* the flash LED v2 module of a PM6150L (board/torch.c) */
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
+	HAKIOS_HAS_CAMERA_SM7435   = 1u << 25,  /* cameras on an SM7435's TFE640/CSID640/CSIPHY v1.2.3 blocks, powered by
+	                                         * a WL2866D PMIC, wired as the board's camera { } says (board/camera.c) */
 	HAKIOS_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (board/wifi.c) */
 	HAKIOS_HAS_MIC_WCD938X     = 1u << 12,  /* the microphones on a WCD938x codec, through the audio DSP (board/mic.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN_UART = 1u << 17, /* Qualcomm Bluetooth over a GENI UART (board/bt_uart.c) */
@@ -85,6 +88,7 @@ enum {
 	HAKIOS_SUPPLY_NONE = 0,                 /* not switched: always on, or not there */
 	HAKIOS_SUPPLY_LDO  = 1,                 /* "ldoN MVmV": a regulator of the sensors' PMIC (a PM8008's LDO1 to LDO7), at a set point */
 	HAKIOS_SUPPLY_GPIO = 2,                 /* "gpioN MVmV USus": a fixed regulator that a pin of the SoC switches */
+	HAKIOS_SUPPLY_RPMH = 3,                 /* "rpmh NAME MVmV": an RPMh VRM regulator by its cmd-db name */
 };
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
@@ -408,10 +412,11 @@ struct hakios_board {
 		uint16_t pmic_reset;            /* the PMIC GPIO its reset is on: SPMI slave << 8 | the peripheral's high byte */
 		uint8_t sensor_count;           /* 0: the board says nothing of its cameras */
 		uint8_t test_sensor;            /* which the driver works on by itself (cam=1..4) */
-		uint8_t darwin_sensor, darwin_front;  /* Darwin's back camera (cam=5) and its front one (0xff: none) */
+		uint8_t darwin_sensor, darwin_front, darwin_ultra;  /* Darwin's back, front, and ultra-wide cameras (0xff: none) */
 		struct hakios_camera_sensor {
 			const char *name;               /* "macro", "wide", ...: what cam_sensor= picks it by */
 			const char *chip;               /* one of the camera driver's chips */
+			const char *alt_chip;           /* optional fallback chip on the same slot (NULL: none) */
 			uint8_t cci, cci_master;        /* the CCI the sensor is on and which of its two masters ... */
 			uint8_t sda, scl;               /* ... and that master's pins */
 			uint8_t reset;                  /* the sensor's reset pin */
@@ -422,10 +427,11 @@ struct hakios_board {
 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
 			uint16_t focus_mv;              /* ... and its voltage */
 			struct hakios_camera_supply {
-				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it) */
-				uint8_t ldo;            /* _LDO: which */
+				uint8_t kind;           /* HAKIOS_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO, or _RPMH */
+				uint8_t ldo;            /* _LDO: which (PM8008 1..7, WL2866D 1=DVDD1 2=DVDD2 3=AVDD1 4=AVDD2) */
 				uint16_t mv;            /* the set point (for _GPIO: what the switched regulator gives) */
 				uint16_t gpio, ramp_us; /* _GPIO: the pin, active high, and how long the regulator takes */
+				char rpmh[8];           /* _RPMH: regulator name in RPMh cmd-db (e.g. "ldob15") */
 			} vana, vdig, vio;
 		} sensors[4];
 	} cameras;
@@ -478,5 +484,13 @@ extern const unsigned hakios_feature_count;
 
 /* Says in the log which board this is and what it has; called once while the system starts. */
 void hakios_board_init(void);
+
+/*
+ * Shared per-(sda, scl) bus lock for drivers bit-banging the same physical I2C pins
+ * (e.g. garnet gpio24/25 shared by speaker AW88261 and camera WL2866D).
+ */
+#define HAKIOS_I2C_GPIO_SHARED_LOCK 1
+void hakios_i2c_gpio_lock(unsigned sda, unsigned scl);
+void hakios_i2c_gpio_unlock(unsigned sda, unsigned scl);
 
 #endif /* _HAKIOS_BOARD_H */

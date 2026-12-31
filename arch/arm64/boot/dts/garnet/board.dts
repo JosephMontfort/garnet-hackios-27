@@ -10,7 +10,7 @@
 	// Features whose drivers exist in common and whose board/SoC sections are verified for Garnet.
 	// Note: Adreno 710 (Gen 7_3_0) and dual AW88261 (with reset/spksw GPIOs) await driver/feature support.
 	features = "cpufreq-epss", "display-scan", "ddr-rpmh", "battery-uefi", "buttons-pmic", "adsp", "touch-ft3683g", "gpu-a710", "wifi-wcn6750",
-	           "modem-sm7325", "speaker-aw88261", "mic-wcd938x", "haptic-qcom-hv", "bluetooth-wcn6750";
+	           "modem-sm7325", "speaker-aw88261", "mic-wcd938x", "haptic-qcom-hv", "bluetooth-wcn6750", "camera-sm7435", "torch-pm6150l";
 
 	// Verified DCS panel parameters from live_fdt.dts (qcom,mdss_dsi_n16_36_0d_0a_dsc_vid)
 	// and live /sys/class/backlight/panel0-backlight (max_brightness = 4095, type = raw).
@@ -86,6 +86,14 @@
 		vmax-mv = <1400>;
 		tap-vmax-mv = <2500>;
 		lra-us = <5767>;
+	};
+
+	// PM6150L Flash LED v2 (qcom,pm6150l-flash-led-v2, SPMI slave 5 @ 0xd300) and PM6150L
+	// temp-alarm (SPMI slave 4 @ 0x2400). Verified from live DT, leds-qpnp-flash-v2.ko,
+	// and Android torch sysfs diff (led:torch_0 + led:torch_1 at 70 mA each via led:switch_2).
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
 	};
 
 	// The audio DSP (reserved-memory adsp_region@9f500000 in live_fdt.dts).
@@ -171,6 +179,63 @@
 		memory = <0x8bc00000>;
 		memory_size = <0x0e600000>;
 		pas_id = <4>;
+	};
+
+	// Cameras on Garnet (SM7435 / parrot): WL2866D PMIC on QUP0 SE2 I2C (GPIO 24/25, EN GPIO 36, addr 0x28).
+	// WL2866D channels: ldo1 = DVDD1 (1.8V VIO), ldo2 = DVDD2, ldo3 = AVDD1 (2.8V front), ldo4 = AVDD2 (2.2V wide).
+	camera {
+		pmic-pins = <24 25>;
+		pmic-reset = <36>;
+		test-sensor = "wide";
+		darwin-sensor = "wide";
+		darwin-front = "front";
+		darwin-ultra = "ultra";
+
+		sensor@0 {
+			name = "wide";
+			chip = "OV64B40";
+			alt-chip = "S5KHP3";
+			cci = <0 1>;
+			pins = <51 52>;
+			reset = <45>;
+			mclk = <3>;
+			mclk-pin = <42>;
+			csiphy = <1>;
+			vana = "ldo4 2200mV";
+			vdig = "gpio67 1040mV 500us";
+			vio = "ldo1 1800mV";
+			focus-motor = "dw9800";
+			focus-supply = "ldoe5 2800mV";
+		};
+
+		sensor@1 {
+			name = "front";
+			chip = "OV16A1Q";
+			upside-down;
+			cci = <0 0>;
+			pins = <49 50>;
+			reset = <44>;
+			mclk = <0>;
+			mclk-pin = <39>;
+			csiphy = <3>;
+			vana = "gpio58 2800mV 500us";
+			vdig = "ldo2 1200mV";
+			vio = "ldo1 1800mV";
+		};
+
+		sensor@2 {
+			name = "ultra";
+			chip = "IMX355";
+			cci = <1 0>;
+			pins = <53 54>;
+			reset = <47>;
+			mclk = <1>;
+			mclk-pin = <40>;
+			csiphy = <0>;
+			vana = "ldo3 2800mV";
+			vdig = "rpmh ldob15 1220mV";
+			vio = "ldo1 1800mV";
+		};
 	};
 
 	// The loader under Mu-Silicium UEFI (verified in xnuloader/loader.c & garnetPkg APRIORI.inc).

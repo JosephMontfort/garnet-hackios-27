@@ -42,6 +42,10 @@ bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length));
 /* What has gone through, for the log. */
 void hakios_ipa_status(char *to, size_t size);
+/* Where the modem RX/TX GSI rings stand, for the log. */
+void hakios_ipa_rings(char *to, size_t size);
+/* Dump EE0 + EE1 GSI status, error logs, and modem channel states after DSP_FATAL (IPA v5+, read-only). */
+void hakios_ipa_modem_crashed(void);
 /* The IPA endpoints of this processor's data path to and from the modem (for QMI DPM Open Port). */
 void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 
@@ -52,6 +56,12 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
  * addresses; mtu 0: unknown), or down. From any thread.
  */
 void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
+/*
+ * Called by the modem driver: the IPv6 data session is up (addr/gw/dns in network byte order;
+ * prefix_len 0..128; mtu 0: unknown), or down. From any thread.
+ */
+void hakios_cell_session_v6(bool up, const uint8_t addr[16], uint8_t prefix_len, const uint8_t gw[16],
+    const uint8_t dns1[16], const uint8_t dns2[16], uint32_t mtu);
 /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
 void hakios_cell_attach(void);
 

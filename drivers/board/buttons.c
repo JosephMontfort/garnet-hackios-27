@@ -327,6 +327,7 @@ buttons_woken(bool held)
 	printf("buttons: power PRESSED to wake the system (released before it was awake)\n");
 	power.presses++;
 	hakios_touch_post(HAKIOS_BUTTON_DOWN, power.record, 0, 0);
+	delay_for_interval(40, NSEC_PER_MSEC);
 	hakios_touch_post(HAKIOS_BUTTON_UP, power.record, 0, 0);
 }
 

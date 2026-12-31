@@ -35,6 +35,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -161,12 +162,32 @@ static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16
 		s.next_out = out;
 		s.avail_out = sizeof out;
 		r = inflate(&s, Z_NO_FLUSH);
-		if (r != Z_OK && r != Z_STREAM_END) break;
-		if (write_all(fd, out, sizeof out - s.avail_out) != 0) { r = Z_ERRNO; break; }
-		if (r == Z_OK && s.avail_in == 0 && left == 0 && s.avail_out != 0) { r = Z_DATA_ERROR; break; }  /* input ended early */
+		if (r != Z_OK && r != Z_STREAM_END) {
+			fprintf(stderr, "installerd: unpack_data: inflate rc=%d msg=%s in_left=%llu out=%llu/%llu\n",
+			    r, s.msg ? s.msg : "(none)", (unsigned long long)(left + s.avail_in),
+			    (unsigned long long)s.total_out, (unsigned long long)usize);
+			break;
+		}
+		if (write_all(fd, out, sizeof out - s.avail_out) != 0) {
+			int saved_errno = errno;
+			fprintf(stderr, "installerd: unpack_data: write failed errno=%d (%s) out=%llu/%llu\n",
+			    saved_errno, strerror(saved_errno), (unsigned long long)s.total_out, (unsigned long long)usize);
+			r = Z_ERRNO;
+			break;
+		}
+		if (r == Z_OK && s.avail_in == 0 && left == 0 && s.avail_out != 0) {
+			fprintf(stderr, "installerd: unpack_data: truncated deflate stream out=%llu/%llu\n",
+			    (unsigned long long)s.total_out, (unsigned long long)usize);
+			r = Z_DATA_ERROR;
+			break;
+		}
 	}
 	uint64_t total = s.total_out;
 	inflateEnd(&s);
+	if (r == Z_STREAM_END && total != usize) {
+		fprintf(stderr, "installerd: unpack_data: size mismatch got=%llu expected=%llu\n",
+		    (unsigned long long)total, (unsigned long long)usize);
+	}
 	return r == Z_STREAM_END && total == usize ? 0 : -1;
 }
 
@@ -506,6 +527,322 @@ static int register_app_once(NSString *app, NSString *bid)
 	return 1;
 }
 
+/*
+ * Register a standalone system/jailbreak app bundle (e.g. /Applications/Sileo.app or
+ * /jb/Applications/Sileo.app) with iOS 27 LaunchServices. Legacy uicache calls
+ * -[LSApplicationWorkspace registerApplicationDictionary:withObserverNotification:] which
+ * unconditionally logs and returns NO on iOS 27; using iOS 27's rebuild/containerized
+ * registration APIs makes Sileo appear on SpringBoard's Home Screen.
+ */
+static NSString *resolve_real_app_path(NSString *app)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *infoPath = [app stringByAppendingPathComponent:@"Info.plist"];
+	NSDictionary *attrs = [fm attributesOfItemAtPath:infoPath error:nil];
+	if (attrs != nil && [attrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+		NSString *realInfo = [infoPath stringByResolvingSymlinksInPath];
+		if (realInfo.length > 0) {
+			return [realInfo stringByDeletingLastPathComponent];
+		}
+	}
+	NSString *resolved = [app stringByResolvingSymlinksInPath];
+	return resolved.length > 0 ? resolved : app;
+}
+
+static int register_system_app(NSString *app, BOOL force)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	app = resolve_real_app_path(app);
+	BOOL isDir = NO;
+	if (![fm fileExistsAtPath:app isDirectory:&isDir] || !isDir) {
+		say("register-app: %s not found", app.UTF8String);
+		return 1;
+	}
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *bid = info[@"CFBundleIdentifier"];
+	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+		say("register-app: %s has no CFBundleIdentifier", app.UTF8String);
+		return 1;
+	}
+	dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+	if (!force) {
+		Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+		if (proxyCls != Nil) {
+			id proxy = ((id (*)(id, SEL, id))objc_msgSend)((id)proxyCls,
+			    sel_registerName("applicationProxyForIdentifier:"), bid);
+			if (proxy != nil && [proxy respondsToSelector:sel_registerName("isInstalled")] &&
+			    ((BOOL (*)(id, SEL))objc_msgSend)(proxy, sel_registerName("isInstalled"))) {
+				NSURL *u = [proxy respondsToSelector:sel_registerName("bundleURL")]
+				    ? ((NSURL *(*)(id, SEL))objc_msgSend)(proxy, sel_registerName("bundleURL")) : nil;
+				NSString *atype = [proxy respondsToSelector:sel_registerName("applicationType")]
+				    ? ((NSString *(*)(id, SEL))objc_msgSend)(proxy, sel_registerName("applicationType")) : nil;
+				if (u != nil && [fm fileExistsAtPath:u.path] &&
+				    [atype isKindOfClass:[NSString class]] && [atype isEqualToString:@"User"]) {
+					say("register-app: %s already registered (User) at %s", bid.UTF8String, u.path.UTF8String);
+					return 0;
+				}
+				say("register-app: %s had applicationType=%s; re-registering as User for SpringBoard visibility",
+				    bid.UTF8String, atype != nil ? atype.UTF8String : "(nil)");
+			}
+		}
+	}
+	/*
+	 * On iOS 27, com.apple.lsd.rebuild is unavailable (NSCocoaErrorDomain 4097), so registration
+	 * goes through registerContainerizedApplicationWithInfoDictionaries:. That API requires
+	 * ApplicationType="User" and BundleContainer so SpringBoard's SBIconModel and App Library
+	 * surface the icon (registering ApplicationType="System" without BundleContainer records it
+	 * in lsd silently without creating a Home Screen or App Library icon).
+	 */
+	NSMutableDictionary *d = bundle_record(app, @"User", @"MCMAppDataContainer");
+	if (d == nil) {
+		say("register-app: could not build bundle_record for %s", app.UTF8String);
+		return 1;
+	}
+	d[@"IsDeletable"] = @NO;
+	d[@"BundleContainer"] = app.stringByDeletingLastPathComponent;
+	[d removeObjectForKey:@"_LSBundlePlugins"];
+	NSArray *records = @[ d ];
+	Class ws = NSClassFromString(@"LSApplicationWorkspace");
+	id w = ws != Nil ? [ws defaultWorkspace] : nil;
+	SEL contained = NSSelectorFromString(@"registerContainerizedApplicationWithInfoDictionaries:operationUUID:requestContext:saveObserver:registrationError:");
+	SEL rebuild = NSSelectorFromString(@"registerApplicationForRebuildWithInfoDictionaries:requestContext:registrationError:");
+	NSError *e1 = nil, *e2 = nil;
+	if (w != nil && [w respondsToSelector:contained]) {
+		uintptr_t (*f)(id, SEL, id, id, id, id, NSError **) = (uintptr_t (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend;
+		if (f(w, contained, records, [NSUUID UUID], nil, nil, &e1) != 0 && e1 == nil) {
+			say("register-app: %s registered (User) from %s (containerized call)", bid.UTF8String, app.UTF8String);
+			return 0;
+		}
+		say("register-app: %s containerized failed: %s", bid.UTF8String, e1 != nil ? e1.description.UTF8String : "NO");
+	}
+	if (w != nil && [w respondsToSelector:rebuild]) {
+		uintptr_t (*f)(id, SEL, id, id, NSError **) = (uintptr_t (*)(id, SEL, id, id, NSError **))objc_msgSend;
+		if (f(w, rebuild, records, nil, &e2) != 0 && e2 == nil) {
+			say("register-app: %s registered (User) from %s (rebuild call)", bid.UTF8String, app.UTF8String);
+			return 0;
+		}
+		say("register-app: %s rebuild failed: %s", bid.UTF8String, e2 != nil ? e2.description.UTF8String : "NO");
+	}
+	return 1;
+}
+
+static void register_jb_apps_boot(void)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSMutableArray<NSString *> *pending = [NSMutableArray array];
+	NSMutableSet<NSString *> *seenBids = [NSMutableSet set];
+
+	void (^addCandidate)(NSString *) = ^(NSString *rawPath) {
+		NSString *path = resolve_real_app_path(rawPath);
+		BOOL isDir = NO;
+		NSString *plistPath = [path stringByAppendingPathComponent:@"Info.plist"];
+		if (![fm fileExistsAtPath:path isDirectory:&isDir] || !isDir || ![fm fileExistsAtPath:plistPath]) {
+			return;
+		}
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+		NSString *bid = info[@"CFBundleIdentifier"];
+		if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+			return;
+		}
+		if ([seenBids containsObject:bid]) {
+			return;
+		}
+		[seenBids addObject:bid];
+		[pending addObject:path];
+	};
+
+	/* Prefer preinstalled Sileo in /Applications, then scan all Sileo/dpkg-installed apps in /var/jb/Applications and /jb/Applications. */
+	addCandidate(@"/Applications/Sileo.app");
+	for (NSString *dir in @[ @"/var/jb/Applications", @"/jb/Applications" ]) {
+		NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+		for (NSString *name in entries) {
+			if (![name hasSuffix:@".app"]) {
+				continue;
+			}
+			addCandidate([dir stringByAppendingPathComponent:name]);
+		}
+	}
+
+	if (pending.count == 0) {
+		say("register-app: no jailbreak apps found in /Applications/Sileo.app, /var/jb/Applications, or /jb/Applications");
+		return;
+	}
+	say("register-app: boot scan found %lu jailbreak app(s)", (unsigned long)pending.count);
+	for (int attempt = 1; attempt <= 6 && pending.count > 0; attempt++) {
+		NSMutableArray<NSString *> *remaining = [NSMutableArray array];
+		for (NSString *path in pending) {
+			if (register_system_app(path, NO) != 0) {
+				[remaining addObject:path];
+			}
+		}
+		pending = remaining;
+		if (pending.count > 0 && attempt < 6) {
+			sleep(10);
+		}
+	}
+	for (NSString *path in pending) {
+		say("register-app: gave up registering %s after 6 attempts", path.UTF8String);
+	}
+}
+
+/*
+ * Watch /var/jb/Applications and /jb/Applications for newly installed or updated Sileo/dpkg
+ * .app bundles and register them with iOS 27 LaunchServices immediately so they appear in
+ * SpringBoard / App Library without requiring a reboot (legacy uicache fails on iOS 27).
+ */
+static BOOL jb_app_bundle_ready(NSString *path, double *mtimeOut)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	BOOL isDir = NO;
+	NSString *plistPath = [path stringByAppendingPathComponent:@"Info.plist"];
+	if (![fm fileExistsAtPath:path isDirectory:&isDir] || !isDir || ![fm fileExistsAtPath:plistPath]) {
+		return NO;
+	}
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+	NSString *bid = info[@"CFBundleIdentifier"];
+	if (![bid isKindOfClass:[NSString class]] || bid.length == 0) {
+		return NO;
+	}
+	NSString *execName = info[@"CFBundleExecutable"];
+	if ([execName isKindOfClass:[NSString class]] && execName.length > 0) {
+		NSString *execPath = [path stringByAppendingPathComponent:execName];
+		if (![fm fileExistsAtPath:execPath]) {
+			return NO;
+		}
+	}
+	if (mtimeOut != NULL) {
+		struct stat st;
+		if (stat(plistPath.UTF8String, &st) == 0) {
+			*mtimeOut = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec * 1e-9;
+		} else {
+			*mtimeOut = 0.0;
+		}
+	}
+	return YES;
+}
+
+static void watch_jb_apps(void)
+{
+	NSArray<NSString *> *dirs = @[ @"/var/jb/Applications", @"/jb/Applications" ];
+	NSMutableDictionary<NSString *, NSNumber *> *registeredMtime = [NSMutableDictionary dictionary];
+	NSMutableDictionary<NSString *, NSNumber *> *failCount = [NSMutableDictionary dictionary];
+
+	/* Seed with bundles already present after register_jb_apps_boot(). */
+	{
+		NSFileManager *fm = [NSFileManager defaultManager];
+		for (NSString *dir in dirs) {
+			for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+				if (![name hasSuffix:@".app"]) continue;
+				NSString *path = resolve_real_app_path([dir stringByAppendingPathComponent:name]);
+				double mt = 0.0;
+				if (jb_app_bundle_ready(path, &mt)) {
+					registeredMtime[path] = @(mt);
+				}
+			}
+		}
+	}
+
+	int kq = kqueue();
+	int fds[2] = { -1, -1 };
+	struct timespec ts = { 3, 0 };
+	say("register-app: watching /var/jb/Applications and /jb/Applications for Sileo installs");
+
+	for (;;) {
+		@autoreleasepool {
+			for (NSUInteger i = 0; i < dirs.count; i++) {
+				if (fds[i] < 0 && kq >= 0) {
+					int fd = open(dirs[i].UTF8String, O_EVTONLY | O_CLOEXEC);
+					if (fd >= 0) {
+						struct kevent ev;
+						EV_SET(&ev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+						    NOTE_WRITE | NOTE_EXTEND | NOTE_LINK | NOTE_RENAME | NOTE_DELETE, 0, NULL);
+						if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) {
+							fds[i] = fd;
+						} else {
+							close(fd);
+						}
+					}
+				}
+			}
+
+			int nev = 0;
+			if (kq >= 0) {
+				struct kevent out[4];
+				nev = kevent(kq, NULL, 0, out, 4, &ts);
+				for (int e = 0; e < nev; e++) {
+					if (out[e].fflags & (NOTE_DELETE | NOTE_RENAME)) {
+						for (NSUInteger i = 0; i < dirs.count; i++) {
+							if (fds[i] == (int)out[e].ident) {
+								close(fds[i]);
+								fds[i] = -1;
+							}
+						}
+					}
+				}
+			} else {
+				sleep(3);
+			}
+
+			if (nev > 0) {
+				/* Brief debounce so dpkg finishes unpacking Info.plist, icon assets, and binary. */
+				sleep(1);
+			}
+
+			NSFileManager *fm = [NSFileManager defaultManager];
+			NSMutableSet<NSString *> *present = [NSMutableSet set];
+			NSMutableSet<NSString *> *seenBids = [NSMutableSet set];
+
+			for (NSString *dir in dirs) {
+				NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+				for (NSString *name in entries) {
+					if (![name hasSuffix:@".app"]) continue;
+					NSString *path = resolve_real_app_path([dir stringByAppendingPathComponent:name]);
+					[present addObject:path];
+
+					double mt = 0.0;
+					if (!jb_app_bundle_ready(path, &mt)) {
+						continue;
+					}
+					NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+					    [path stringByAppendingPathComponent:@"Info.plist"]];
+					NSString *bid = info[@"CFBundleIdentifier"];
+					if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
+					if ([seenBids containsObject:bid]) continue;
+					[seenBids addObject:bid];
+
+					NSNumber *prev = registeredMtime[path];
+					if (prev != nil && prev.doubleValue == mt) {
+						continue;
+					}
+					int fails = [failCount[path] intValue];
+					if (fails >= 6) {
+						continue;
+					}
+
+					BOOL isUpdate = (prev != nil);
+					say("register-app: detected %s jailbreak app %s (%s)",
+					    isUpdate ? "updated" : "new", path.UTF8String, bid.UTF8String);
+					if (register_system_app(path, isUpdate) == 0) {
+						registeredMtime[path] = @(mt);
+						[failCount removeObjectForKey:path];
+					} else {
+						failCount[path] = @(fails + 1);
+					}
+				}
+			}
+
+			/* Drop entries for bundles removed by Sileo/dpkg so re-installing them triggers registration. */
+			for (NSString *known in [registeredMtime.allKeys copy]) {
+				if (![present containsObject:known]) {
+					[registeredMtime removeObjectForKey:known];
+					[failCount removeObjectForKey:known];
+				}
+			}
+		}
+	}
+}
+
 /* (2026-11-28) the small image's own ldid first (/hakios/bin/ldid: 16.5's Procursus ldid, its libraries in /hakios/lib,
    root26-darwin.sh), then a prefix's. Not optional after all: dyld REFUSES an embedded framework with no signature at all
    ("missing code signature": Spotify's EeveeSwiftProtobuf, Stremio's MobileVLCKit -> exit reason dyld 1 at launch), even
@@ -646,8 +983,8 @@ static int install(NSString *ipa)
 	for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) {
 		if ([n hasSuffix:@".app"]) appName = n;
 	}
-	if (appName == nil) {
-		printf("error Could not unpack the IPA%s\n", r < 0 ? "" : " (no Payload/*.app in it)");
+	if (r < 0 || appName == nil) {
+		printf("error Could not unpack the IPA%s\n", r < 0 ? " (extract failed; check disk space / log)" : " (no Payload/*.app in it)");
 		[fm removeItemAtPath:tmp error:nil];
 		return 1;
 	}
@@ -1050,6 +1387,66 @@ static int kick_appstored(void)
 	return k;
 }
 
+/* safe delete of a downloaded .ipa file requested by SpringBoard's Install IPA picker */
+static BOOL safe_ipa_delete_path(NSString *path)
+{
+	if (path.length == 0 || ![path hasPrefix:@"/"] || [path rangeOfString:@"\n"].location != NSNotFound) return NO;
+	if (![path.pathExtension.lowercaseString isEqualToString:@"ipa"]) return NO;
+	for (NSString *c in path.pathComponents) {
+		if ([c isEqualToString:@".."]) return NO;
+	}
+	static NSArray<NSString *> *prefixes;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		prefixes = @[
+			@"/var/mobile/Documents/", @"/private/var/mobile/Documents/",
+			@"/var/mobile/Downloads/", @"/private/var/mobile/Downloads/",
+			@"/var/mobile/Media/", @"/private/var/mobile/Media/",
+			@"/var/mobile/Library/Mobile Documents/", @"/private/var/mobile/Library/Mobile Documents/",
+			@"/var/mobile/Containers/Data/Application/", @"/private/var/mobile/Containers/Data/Application/",
+			@"/var/mobile/Containers/Shared/AppGroup/", @"/private/var/mobile/Containers/Shared/AppGroup/",
+			@"/var/mobile/tmp/", @"/private/var/mobile/tmp/",
+			@"/var/tmp/", @"/private/var/tmp/",
+			@"/var/jb/var/mobile/", @"/private/var/jb/var/mobile/",
+		];
+	});
+	for (NSString *p in prefixes) {
+		if ([path hasPrefix:p]) return YES;
+	}
+	return NO;
+}
+
+static int delete_ipa_cmd(int s, const char *raw_path)
+{
+	NSString *path = [NSString stringWithUTF8String:raw_path];
+	if (!safe_ipa_delete_path(path)) {
+		dprintf(s, "error Refused to delete path outside allowed IPA folders\n");
+		return 1;
+	}
+	struct stat st;
+	if (lstat(path.fileSystemRepresentation, &st) != 0) {
+		dprintf(s, "error Cannot find %s (%s)\n", path.lastPathComponent.UTF8String, strerror(errno));
+		return 1;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		dprintf(s, "error Refused: not a regular file\n");
+		return 1;
+	}
+	unsigned long long bytes = (unsigned long long)st.st_size;
+	if (unlink(path.fileSystemRepresentation) != 0) {
+		dprintf(s, "error Could not delete %s (%s)\n", path.lastPathComponent.UTF8String, strerror(errno));
+		return 1;
+	}
+	/* Safari puts each download inside its own Downloads/<UUID>/ directory; remove it only if now empty */
+	NSString *parent = path.stringByDeletingLastPathComponent;
+	if ([parent rangeOfString:@"/Library/Safari/Downloads/"].location != NSNotFound) {
+		(void)rmdir(parent.fileSystemRepresentation);
+	}
+	say("deleted %s (%llu MB)", path.UTF8String, bytes >> 20);
+	dprintf(s, "done deleted\n");
+	return 0;
+}
+
 static void serve_one(int s)
 {
 	char line[2048];
@@ -1062,6 +1459,7 @@ static void serve_one(int s)
 	line[n] = 0;
 	/*
 	 * INSTALL /path.ipa        install a local IPA
+	 * DELETE /path.ipa         delete a downloaded IPA (safe roots, regular .ipa files only)
 	 * GET BUNDLEID SIZE        App Store: download (ipatool) + decrypt (unfairplay) + install
 	 * ACCOUNT                  App Store: who the tools are signed in as
 	 * LOGIN BASE64             App Store: sign in; BASE64 of "EMAIL\nPASSWORD\n[CODE]" -- handed to the worker on its
@@ -1074,6 +1472,9 @@ static void serve_one(int s)
 		argv[1] = "install";
 		argv[2] = line + 8;
 		say("install %s", line + 8);
+	} else if (strncmp(line, "DELETE ", 7) == 0) {
+		(void)delete_ipa_cmd(s, line + 7);
+		return;
 	} else if (strncmp(line, "GET ", 4) == 0 && sscanf(line + 4, "%255s %31s", bid, size) >= 1) {
 		argv[1] = "get";
 		argv[2] = bid;
@@ -1830,6 +2231,12 @@ static int serve(void)
 		@autoreleasepool { cleanup_stale(); }
 	});
 	m2v_owner();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		@autoreleasepool {
+			register_jb_apps_boot();
+			watch_jb_apps();
+		}
+	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		@autoreleasepool { perms_fix(); }
 	});
@@ -1882,6 +2289,7 @@ int main(int argc, char **argv)
 		if (argc >= 3 && strcmp(argv[1], "get") == 0)
 			return get_app(@(argv[2]), argc >= 4 ? atoll(argv[3]) : 0);
 		if (argc == 2 && strcmp(argv[1], "reregister") == 0) return reregister();
+		if (argc == 3 && strcmp(argv[1], "register-app") == 0) return register_system_app(@(argv[2]), YES);
 		if (argc == 2 && strcmp(argv[1], "account") == 0) return account();
 		if (argc == 2 && strcmp(argv[1], "login") == 0) return login();
 		fprintf(stderr, "usage: installerd serve | install FILE.ipa | get BUNDLEID [SIZE] | account | login (stdin)\n");

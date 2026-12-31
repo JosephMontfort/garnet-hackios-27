@@ -2786,9 +2786,9 @@ static volatile bool link_wanted, link_runs;
  * then blocks until the handler has seen a ring of the DSP's.
  */
 static void
-link_wait(void)
+link_wait(uint32_t quiet)
 {
-	sleep_us(1000);
+	sleep_us(quiet < 20 ? 1000 : quiet < 40 ? 2000 : quiet < 80 ? 4000 : 8000);
 }
 
 /* Everything the DSP says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
@@ -2798,13 +2798,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	uint32_t quiet = 0;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		link_wait();
+		bool active = false;
+
+		link_wait(quiet);
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			active = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -2828,6 +2832,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			active = true;
 			lck_mtx_lock(&qrtr_calling);
 			qrtr_input(packet->data, packet->length);
 			lck_mtx_unlock(&qrtr_calling);
@@ -2836,6 +2841,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		quiet = active ? 0 : (quiet < 80 ? quiet + 1 : 80);
 	}
 	/* This thread's handle is no longer one once it ends: a new thread at the same address must not be taken for it (qrtr_close()). */
 	link_thread_is = NULL;
@@ -3870,6 +3876,15 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	return done;
 }
 
+#ifndef HAKIOS_TEST_BT_HOLDS_RAIL
+__attribute__((weak)) bool
+hakios_bt_holds_rail(const char *resource)
+{
+	(void)resource;
+	return false;
+}
+#endif
+
 /* The five rails on, in icnss2's order, or off in the reverse. True: RPMh answered every request. */
 bool
 hakios_wifi_radio_rails(bool on)
@@ -3897,6 +3912,10 @@ hakios_wifi_radio_rails(bool on)
 			address[1] = entry->address + 8, data[1] = 7;
 			address[2] = entry->address + 4, data[2] = 1;
 			done = rpmh_write(address, data, 3);
+		} else if (hakios_bt_holds_rail(radio_rails[i].resource)) {
+			hakios_wifi_say("wifi: %u: the radio's %s (\"%s\" at %#x): kept on (held by Bluetooth)\n",
+			    step, radio_rails[i].name, radio_rails[i].resource, entry->address);
+			continue;
 		} else {
 			address[0] = entry->address + 4, data[0] = 0;
 			done = rpmh_write(address, data, 1);

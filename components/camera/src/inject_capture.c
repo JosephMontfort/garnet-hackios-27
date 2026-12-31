@@ -37,10 +37,13 @@
  * userland/userland/src/inject_media.c.)
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -48,10 +51,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 static int torch = -1;                  /* /dev/hakios-torch */
+static int hakios_camera_log = 2;       /* dup(2) kept past Metal's stderr pipe filter */
 static Class device_class, stream_class;
 static Ivar device_ivar, stream_ivar;
 static unsigned level_said;
@@ -63,7 +68,7 @@ static void preview_path(void);
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[512];
 	va_list ap;
 	int n;
 
@@ -74,7 +79,7 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		write(2, line, (size_t)n);
+		write(hakios_camera_log, line, (size_t)n);
 	}
 }
 
@@ -110,9 +115,16 @@ types_are(Method m, const char *want)
 static void
 torch_set(uint32_t level)
 {
-	ssize_t written = write(torch, &level, sizeof(level));
+	static uint32_t last_level = UINT32_MAX;
 
-	if (written != (ssize_t)sizeof(level) || level_said < 40) {
+	if (level == last_level) {
+		return;
+	}
+	ssize_t written = write(torch, &level, sizeof(level));
+	if (written == (ssize_t)sizeof(level)) {
+		last_level = level;
+	}
+	if (written != (ssize_t)sizeof(level) || level_said < 20) {
 		level_said++;
 		say("hakios: cameracaptured: the flashlight at %u of 1000%s\n", level,
 		    written == (ssize_t)sizeof(level) ? "" : " (NOT TAKEN by /dev/hakios-torch)");
@@ -460,6 +472,45 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+/*
+ * A photograph comes from our camera with the zoom already in it, and the graph crops it by the zoom once more:
+ * expand FinalCropRect as large as it goes while keeping its aspect ratio (ported from melvincarroz/ios-hyper).
+ */
+static void (*original_scaler_render)(id, SEL, void *, id);
+
+static void
+photo_scaler_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFStringRef *md = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+	CFStringRef *key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferMetadata_FinalCropRect");
+	CFTypeRef m = sample_buffer != NULL && md != NULL ? CMGetAttachment(sample_buffer, *md, NULL) : NULL;
+	CGRect r;
+
+	if (m != NULL && key != NULL && CFGetTypeID(m) == CFDictionaryGetTypeID()) {
+		CFTypeRef was = CFDictionaryGetValue(m, *key);
+
+		if (was != NULL && CFGetTypeID(was) == CFDictionaryGetTypeID() && CGRectMakeWithDictionaryRepresentation(was, &r) &&
+		    r.size.width > 0 && r.size.height > 0 && r.size.width <= 1 && r.size.height <= 1) {
+			double k = 1 / (r.size.width > r.size.height ? r.size.width : r.size.height);
+			double w = r.size.width * k, h = r.size.height * k;
+			CFDictionaryRef now = CGRectCreateDictionaryRepresentation(CGRectMake((1 - w) / 2, (1 - h) / 2, w, h));
+			CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, m);
+
+			if (now != NULL && copy != NULL) {
+				CFDictionarySetValue(copy, *key, now);
+				CMSetAttachment(sample_buffer, *md, copy, kCMAttachmentMode_ShouldPropagate);
+			}
+			if (now != NULL) {
+				CFRelease(now);
+			}
+			if (copy != NULL) {
+				CFRelease(copy);
+			}
+		}
+	}
+	original_scaler_render(self, sel, sample_buffer, input);
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -526,6 +577,180 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * Video encoder hook (ported from melvincarroz/ios-hyper 2026-12-26):
+ *  - When VTParavirtualizationIsRunningInGuest() is present and active, switch video recordings from
+ *    HEVC ('hvc1') to H.264 ('avc1') so the paravirtual encoder handles them in real time.
+ *  - Otherwise (software VCPHEVC only), disable B-frame reordering and enable RealTime mode with a
+ *    bounded delay so 1080p video encoding does not build an unbounded queue that hits BWGraph stop:'s
+ *    10-second timeout (SIGTRAP / StopTime) and loses the recording.
+ * Still photographs do not pass through BWVideoCompressorNode and remain untouched.
+ */
+typedef id (*compressor_init_fn)(id, SEL, CFDictionaryRef, bool, bool, double, bool, int, id);
+static compressor_init_fn original_compressor_init;
+
+static CFDictionaryRef
+video_settings_adjusted(CFDictionaryRef asked, bool *switched_h264)
+{
+	CFTypeRef codec = CFDictionaryGetValue(asked, CFSTR("AVVideoCodecKey")), inner;
+	bool (*in_guest)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+	bool use_h264 = in_guest != NULL && in_guest();
+
+	*switched_h264 = false;
+	if (codec == NULL || !CFEqual(codec, CFSTR("hvc1")) || access("/private/var/tmp/camera-hevc", F_OK) == 0) {
+		return NULL;
+	}
+	CFMutableDictionaryRef settings = CFDictionaryCreateMutableCopy(NULL, 0, asked);
+	if (settings == NULL) {
+		return NULL;
+	}
+	if (use_h264) {
+		CFDictionarySetValue(settings, CFSTR("AVVideoCodecKey"), CFSTR("avc1"));
+		*switched_h264 = true;
+	}
+	inner = CFDictionaryGetValue(asked, CFSTR("AVVideoCompressionPropertiesKey"));
+	CFMutableDictionaryRef properties = (inner != NULL && CFGetTypeID(inner) == CFDictionaryGetTypeID())
+	    ? CFDictionaryCreateMutableCopy(NULL, 0, inner)
+	    : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (properties != NULL) {
+		int32_t gop = 30, delay = 1;
+		CFNumberRef n_gop = CFNumberCreate(NULL, kCFNumberSInt32Type, &gop);
+		CFNumberRef n_delay = CFNumberCreate(NULL, kCFNumberSInt32Type, &delay);
+
+		CFDictionarySetValue(properties, CFSTR("AllowFrameReordering"), kCFBooleanFalse);
+		CFDictionarySetValue(properties, CFSTR("RealTime"), kCFBooleanTrue);
+		if (n_gop != NULL) {
+			CFDictionarySetValue(properties, CFSTR("MaxKeyFrameInterval"), n_gop);
+			CFRelease(n_gop);
+		}
+		if (n_delay != NULL) {
+			CFDictionarySetValue(properties, CFSTR("MaxFrameDelayCount"), n_delay);
+			CFRelease(n_delay);
+		}
+		if (use_h264) {
+			CFTypeRef rate = CFDictionaryGetValue(properties, CFSTR("AverageBitRate"));
+			double bits;
+
+			if (CFDictionaryContainsKey(properties, CFSTR("ProfileLevel"))) {
+				CFDictionarySetValue(properties, CFSTR("ProfileLevel"), CFSTR("H264_High_AutoLevel"));
+			}
+			if (rate != NULL && CFGetTypeID(rate) == CFNumberGetTypeID() &&
+			    CFNumberGetValue(rate, kCFNumberDoubleType, &bits)) {
+				CFTypeRef w = CFDictionaryGetValue(settings, CFSTR("AVVideoWidthKey"));
+				CFTypeRef h = CFDictionaryGetValue(settings, CFSTR("AVVideoHeightKey"));
+				double width = 0, height = 0;
+
+				bits *= 1.8;
+				if (w != NULL && h != NULL && CFGetTypeID(w) == CFNumberGetTypeID() &&
+				    CFGetTypeID(h) == CFNumberGetTypeID() &&
+				    CFNumberGetValue(w, kCFNumberDoubleType, &width) &&
+				    CFNumberGetValue(h, kCFNumberDoubleType, &height) &&
+				    bits < width * height * 8) {
+					bits = width * height * 8;
+				}
+				CFNumberRef more = CFNumberCreate(NULL, kCFNumberDoubleType, &bits);
+				if (more != NULL) {
+					CFDictionarySetValue(properties, CFSTR("AverageBitRate"), more);
+					CFRelease(more);
+				}
+			}
+		}
+		CFDictionarySetValue(settings, CFSTR("AVVideoCompressionPropertiesKey"), properties);
+		CFRelease(properties);
+	}
+	return settings;
+}
+
+static id
+compressor_init(id self, SEL sel, CFDictionaryRef asked, bool over_capture, bool stereo, double rate, bool delayed, int lossy, id cameras)
+{
+	bool h264 = false;
+	CFDictionaryRef settings = asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID()
+	    ? video_settings_adjusted(asked, &h264) : NULL;
+	id made = original_compressor_init(self, sel, settings != NULL ? settings : asked, over_capture, stereo, rate, delayed, lossy, cameras);
+
+	if (settings != NULL) {
+		say("hakios: cameracaptured: video encoder configured (%s, RealTime=1, AllowFrameReordering=0)\n",
+		    h264 ? "H.264 paravirtual" : "HEVC low-latency");
+		CFRelease(settings);
+	}
+	return made;
+}
+
+static void (*original_compressor_render)(id, SEL, void *, id);
+
+static void
+compressor_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFTypeRef asked = sample_buffer != NULL ? CMGetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), NULL) : NULL;
+
+	if (asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID()) {
+		bool h264 = false;
+		CFDictionaryRef settings = video_settings_adjusted(asked, &h264);
+
+		if (settings != NULL) {
+			CMSetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), settings, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(settings);
+			say("hakios: cameracaptured: recording video encoder configured (%s, RealTime=1, AllowFrameReordering=0)\n",
+			    h264 ? "H.264 paravirtual" : "HEVC low-latency");
+		}
+	}
+	original_compressor_render(self, sel, sample_buffer, input);
+}
+
+static void
+video_encoder(void)
+{
+	static const char name[] = "initWithCompressionSettings:overCaptureEnabled:stereoVideoCompressionEnabled:maxVideoFrameRate:"
+	    "delayedCompressorCleanupEnabled:maxLossyCompressionLevel:cameraInfoByPortType:";
+	static const char *const known[] = { "@@:@BBfBi@", "@@:@BBdBi@", "@@:@BBfBI@", "@@:@BBdBI@" };
+	Class cls = objc_getClass("BWVideoCompressorNode");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	IMP was;
+
+	if (replace("BWVideoCompressorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)compressor_render, &was)) {
+		original_compressor_render = (void (*)(id, SEL, void *, id))was;
+	}
+	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		if (types_are(m, known[i])) {
+			original_compressor_init = (compressor_init_fn)method_getImplementation(m);
+			method_setImplementation(m, (IMP)compressor_init);
+			return;
+		}
+	}
+	say("hakios: cameracaptured: BWVideoCompressorNode init encoding %s (RecordingVideoSettings hook still active)\n",
+	    m ? method_getTypeEncoding(m) : "not found");
+}
+
+/* Diagnostic: name any ACTIVE sink node before BWGraph stop:'s 10 s timeout traps */
+static void (*original_log_active_sinks)(id, SEL);
+
+static void
+log_active_sinks(id self, SEL sel)
+{
+	say("hakios: cameracaptured: BWGraph stop timed out (10 s) — active sink nodes:\n");
+	if (original_log_active_sinks != NULL) {
+		original_log_active_sinks(self, sel);
+	}
+	Ivar sinks_iv = class_getInstanceVariable(object_getClass(self), "_sinkNodes");
+	id sinks = sinks_iv != NULL ? object_getIvar(self, sinks_iv) : nil;
+	if (sinks != nil && class_respondsToSelector(object_getClass(sinks), sel_registerName("count"))) {
+		long n = ((long (*)(id, SEL))objc_msgSend)(sinks, sel_registerName("count"));
+		for (long i = 0; i < n; i++) {
+			id node = ((id (*)(id, SEL, long))objc_msgSend)(sinks, sel_registerName("objectAtIndex:"), i);
+			id nm = node != nil && class_respondsToSelector(object_getClass(node), sel_registerName("name"))
+			    ? ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("name")) : nil;
+			char nbuf[96] = "?";
+			if (nm != nil) {
+				CFStringGetCString((CFStringRef)nm, nbuf, sizeof(nbuf), kCFStringEncodingUTF8);
+			}
+			say("hakios: cameracaptured:   sink[%ld]: %s (%s)\n", i, nbuf, node ? class_getName(object_getClass(node)) : "nil");
+		}
+	}
+}
+
+static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
+
 static void
 camera_init(void)
 {
@@ -551,22 +776,27 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	if (replace("BWStillImageScalerNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)photo_scaler_render, &was)) {
+		original_scaler_render = (void (*)(id, SEL, void *, id))was;
+	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
-	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
-	 * our Metal compiler) gave pictures of zeros: the preview's frames were displayed (BWImageQueueSinkNode, about
-	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
-	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
+	 * one camera here, and its Core Image kernels gave pictures of zeros. Replace it with stitcher_render(), which
+	 * preserves the stitcher's exact aspect-ratio geometry and front-camera mirroring flip before the Preview Scaler.
 	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
+	if (replace("BWGraph", "_logActiveSinkNodesAfterGraphStopTimeout", "v@:", (IMP)log_active_sinks, &was)) {
+		original_log_active_sinks = (void (*)(id, SEL))was;
+	}
 	preview_path();
 	register_hevc_encoder();
+	video_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 
@@ -574,51 +804,299 @@ camera_init(void)
  * The Preview Scaler (a BWPixelTransferNode of the preview sink, crop mode 1) crops each buffer to the rect in its
  * metadata ("FinalCropRect"), which the preview stitcher wrote NaN (its camera information has no base zoom factor
  * here): the transfer from a NaN rect is -21774 and the preview stays dark. In crop mode 0 the node takes the whole
- * buffer: the preview is the camera's picture as it is, its overscan included, but a picture.
+ * buffer.
  */
 typedef void (*crop_mode_fn)(id, SEL, int);
 static crop_mode_fn original_set_crop_mode;
 
 /*
- * The stitcher, passed by (below), also turned the camera's landscape buffer (4032x3024) into the preview's
- * portrait (828x1792), by the rotation the graph gives it (setRotationDegrees:). Passed by, the Preview Scaler
- * scaled the landscape buffer into the portrait one and wrote only bands of it: the rest of each frame stayed the
- * YCbCr black of an unwritten buffer (logs/054046-run.log, fb_yuv's profile). The rotation is handed to the
- * Preview Scaler instead.
+ * Stitcher geometry ported from melvincarroz/ios-hyper (popsicle, 2026-11-25):
+ *  - outputDimensions (after turn), primaryCameraAspectRatio, primaryCaptureRectCenter: pad the camera's
+ *    4:3 / 16:9 buffer into a canvas of the preview's proportions so the Preview Scaler scales isotropically
+ *    instead of squeezing horizontally.
+ *  - flipHorizontal / flipVertical: apply the mirror flip by reversing canvas rows and adjusting the quarter-turn
+ *    rotation by 180 deg when needed, matching FigCaptureRotationDegreesWithMirroring (fixes inverted front preview).
+ *  - Only touch the node named "Preview Scaler" (not "Movie File Scaler").
  */
+struct dims {
+	int             width, height;
+};
+struct point {
+	double          x, y;
+};
+
+struct preview_geometry {
+	struct dims     out;
+	struct dims     before;
+	struct point    centre;
+	double          aspect;
+	int             degrees;
+	bool            flip_horizontal, flip_vertical;
+	int             turn;
+	bool            reversed;
+};
+
 typedef void (*rotation_fn)(id, SEL, int);
 static rotation_fn original_stitcher_rotation;
-static int stitcher_rotation = -1;
+static id preview_stitcher;
+static pthread_mutex_t stitcher_lock = PTHREAD_MUTEX_INITIALIZER;
+extern id objc_retain(id);
+extern void objc_release(id);
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
-	stitcher_rotation = degrees;
+	id before;
+
 	original_stitcher_rotation(self, sel, degrees);
+	pthread_mutex_lock(&stitcher_lock);
+	before = preview_stitcher;
+	preview_stitcher = objc_retain(self);
+	pthread_mutex_unlock(&stitcher_lock);
+	if (before != nil) {
+		objc_release(before);
+	}
+}
+
+static bool
+geometry(id stitcher, struct preview_geometry *g)
+{
+	bool one, quarter, horizontal_before;
+
+	memset(g, 0, sizeof(*g));
+	g->out = ((struct dims (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("outputDimensions"));
+	g->degrees = ((int (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("rotationDegrees"));
+	g->flip_horizontal = ((BOOL (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("flipHorizontal"));
+	g->flip_vertical = ((BOOL (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("flipVertical"));
+	g->centre = ((struct point (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("primaryCaptureRectCenter"));
+	g->aspect = ((double (*)(id, SEL))objc_msgSend)(stitcher, sel_registerName("primaryCameraAspectRatio"));
+	g->degrees = ((g->degrees % 360) + 360) % 360;
+	quarter = g->degrees % 180 != 0;
+	g->before.width = quarter ? g->out.height : g->out.width;
+	g->before.height = quarter ? g->out.width : g->out.height;
+	if (!isfinite(g->aspect) || g->aspect <= 0) {
+		g->aspect = 0;
+	} else if (g->aspect < 1) {
+		g->aspect = 1 / g->aspect;
+	}
+	if (!(g->centre.x > 0 && g->centre.x < 1 && g->centre.y > 0 && g->centre.y < 1)) {
+		g->centre.x = g->centre.y = 0.5;
+	}
+	one = g->flip_horizontal != g->flip_vertical;
+	horizontal_before = one && (g->flip_horizontal != quarter);
+	g->reversed = one;
+	g->turn = (g->degrees + (horizontal_before || (g->flip_horizontal && g->flip_vertical) ? 180 : 0)) % 360;
+	return g->out.width > 0 && g->out.height > 0;
+}
+
+static CVPixelBufferRef
+composed(CVPixelBufferRef from, const struct preview_geometry *g)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static CVPixelBufferPoolRef pool;
+	static size_t pool_w, pool_h;
+	static OSType pool_format;
+	static struct preview_geometry told;
+	static long told_w, told_h;
+	static unsigned lines;
+	OSType format = CVPixelBufferGetPixelFormatType(from);
+	long w = (long)CVPixelBufferGetWidth(from), h = (long)CVPixelBufferGetHeight(from), part = h, cw, ch, x, y;
+	long bw = g->before.width, bh = g->before.height;
+	CVPixelBufferRef to = NULL;
+
+	if ((format != '420v' && format != '420f') || w < 16 || h < 16) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			say("hakios: cameracaptured: preview geometry: a %ldx%ld buffer of format 0x%08x is passed on as it is\n", w, h,
+			    (unsigned)format);
+		}
+		return NULL;
+	}
+	if (bw >= bh && g->aspect * (double)h > (double)w * 1.01) {
+		part = (long)((double)w / g->aspect) & ~1L;
+	}
+	if (bw * part >= bh * w) {
+		ch = part;
+		cw = (part * bw + bh / 2) / bh & ~1L;
+	} else {
+		cw = w;
+		ch = (w * bh + bw / 2) / bw & ~1L;
+	}
+	if (cw < 16 || ch < 16 || cw > 8192 || ch > 8192) {
+		return NULL;
+	}
+	x = (cw - w) / 2 + lround((g->centre.x - 0.5) * (double)cw);
+	x = x >= 0 ? x & ~1L : -(-x & ~1L);
+	y = (ch - h) / 2;
+	y = y >= 0 ? y & ~1L : -(-y & ~1L);
+
+	pthread_mutex_lock(&lock);
+	if ((memcmp(&told, g, sizeof(told)) != 0 || told_w != w || told_h != h) && lines++ < 60) {
+		bool quarter = g->degrees % 180 != 0;
+		double sx = (double)bw / (double)cw, sy = (double)bh / (double)ch;
+
+		told = *g;
+		told_w = w;
+		told_h = h;
+		say("hakios: cameracaptured: preview geometry: the camera's %ldx%ld %s in %ldx%ld at %ld,%ld, turned %d%s -> %dx%d: on the "
+		    "screen the picture is %.0fx%.0f, a circle %.3f as wide as high (stitcher: %d degrees, flips %d %d, aspect %.4f, "
+		    "centre %.4f,%.4f)\n", w, h, format == '420v' ? "420v" : "420f", cw, ch, x, y, g->turn,
+		    g->reversed ? ", rows reversed" : "", g->out.width, g->out.height, quarter ? h * sy : w * sx, quarter ? w * sx : h * sy,
+		    quarter ? sy / sx : sx / sy, g->degrees, g->flip_horizontal, g->flip_vertical, g->aspect, g->centre.x, g->centre.y);
+	}
+	if (cw == w && ch == h && x == 0 && y == 0 && !g->reversed) {
+		pthread_mutex_unlock(&lock);
+		return NULL;
+	}
+	if (pool == NULL || pool_w != (size_t)cw || pool_h != (size_t)ch || pool_format != format) {
+		int32_t wi = (int32_t)cw, hi = (int32_t)ch, fi = (int32_t)format;
+		CFNumberRef nw = CFNumberCreate(NULL, kCFNumberSInt32Type, &wi), nh = CFNumberCreate(NULL, kCFNumberSInt32Type, &hi),
+		    nf = CFNumberCreate(NULL, kCFNumberSInt32Type, &fi);
+		CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		const void *keys[] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+			kCVPixelBufferIOSurfacePropertiesKey };
+		const void *values[] = { nw, nh, nf, surface };
+		CFDictionaryRef want = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+
+		if (pool != NULL) {
+			CVPixelBufferPoolRelease(pool);
+			pool = NULL;
+		}
+		if (CVPixelBufferPoolCreate(NULL, NULL, want, &pool) != kCVReturnSuccess) {
+			pool = NULL;
+		}
+		CFRelease(want);
+		CFRelease(surface);
+		CFRelease(nw);
+		CFRelease(nh);
+		CFRelease(nf);
+		pool_w = (size_t)cw;
+		pool_h = (size_t)ch;
+		pool_format = format;
+	}
+	if (pool == NULL || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &to) != kCVReturnSuccess) {
+		to = NULL;
+	}
+	pthread_mutex_unlock(&lock);
+	if (to == NULL) {
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		CVPixelBufferRelease(to);
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+		CVPixelBufferRelease(to);
+		return NULL;
+	}
+	long left = x > 0 ? x : 0, right = x + (w & ~1L) < cw ? x + (w & ~1L) : cw, into = left - x;
+
+	for (size_t plane = 0; plane < 2; plane++) {
+		uint8_t *d = CVPixelBufferGetBaseAddressOfPlane(to, plane);
+		const uint8_t *s = CVPixelBufferGetBaseAddressOfPlane(from, plane);
+		size_t ds = CVPixelBufferGetBytesPerRowOfPlane(to, plane), ss = CVPixelBufferGetBytesPerRowOfPlane(from, plane);
+		long rows = plane ? ch / 2 : ch, top = plane ? y / 2 : y, high = plane ? h / 2 : h;
+		int black = plane ? 128 : format == '420v' ? 16 : 0;
+
+		if (d == NULL || s == NULL) {
+			break;
+		}
+		for (long r = 0; r < rows; r++) {
+			uint8_t *line = d + (size_t)(g->reversed ? rows - 1 - r : r) * ds;
+
+			if (r < top || r >= top + high || right <= left) {
+				memset(line, black, (size_t)cw);
+				continue;
+			}
+			memset(line, black, (size_t)left);
+			memcpy(line + left, s + (size_t)(r - top) * ss + into, (size_t)(right - left));
+			memset(line + right, black, (size_t)(cw - right));
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	CVBufferPropagateAttachments(from, to);
+	return to;
+}
+
+static void
+stitcher_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	CMSampleBufferRef sb = (CMSampleBufferRef)sample_buffer, made = NULL;
+	CVPixelBufferRef from = sb != NULL ? (CVPixelBufferRef)CMSampleBufferGetImageBuffer(sb) : NULL, to = NULL;
+	CMVideoFormatDescriptionRef description = NULL;
+	CMSampleTimingInfo timing;
+	struct preview_geometry g;
+
+	if (from != NULL && geometry(self, &g)) {
+		to = composed(from, &g);
+	}
+	if (to != NULL && CMSampleBufferGetSampleTimingInfo(sb, 0, &timing) == 0 &&
+	    CMVideoFormatDescriptionCreateForImageBuffer(NULL, to, &description) == 0 &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, to, description, &timing, &made) == 0) {
+		for (uint32_t mode = 0; mode < 2; mode++) {
+			CFDictionaryRef d = CMCopyDictionaryOfAttachments(NULL, sb, mode);
+
+			if (d != NULL) {
+				CMSetAttachments(made, d, mode);
+				CFRelease(d);
+			}
+		}
+	}
+	gnr_render(self, selector, made != NULL ? (void *)made : sample_buffer, input);
+	if (made != NULL) {
+		CFRelease(made);
+	}
+	if (description != NULL) {
+		CFRelease(description);
+	}
+	if (to != NULL) {
+		CVPixelBufferRelease(to);
+	}
 }
 
 static void
 set_crop_mode(id self, SEL sel, int mode)
 {
-	static int told;
+	struct preview_geometry g;
+	CFStringRef name;
+	id stitcher;
+	long width;
+	int degrees;
 
-	if (mode == 1 && !told) {
-		told = 1;
-		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
-	}
 	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
-
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-		} else {
-			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
-		}
+	if (mode != 1) {
+		return;
 	}
+	name = (CFStringRef)((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+	if (name == NULL || !CFEqual(name, CFSTR("Preview Scaler"))) {
+		return;
+	}
+	width = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputWidth"));
+	degrees = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("rotationDegrees"));
+	if (width != 0 || degrees != 0) {
+		say("hakios: cameracaptured: a Preview Scaler without a stitcher: %ld wide, turned %d: left as the graph made it\n", width,
+		    degrees);
+		return;
+	}
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher = preview_stitcher != nil ? objc_retain(preview_stitcher) : nil;
+	pthread_mutex_unlock(&stitcher_lock);
+	if (stitcher == nil || !geometry(stitcher, &g)) {
+		g.degrees = g.turn = 90;
+		g.reversed = false;
+	}
+	if (stitcher != nil) {
+		objc_release(stitcher);
+	}
+	((void (*)(id, SEL, int))objc_msgSend)(self, sel_registerName("setRotationDegrees:"), g.turn);
+	say("hakios: cameracaptured: the Preview Scaler turns by %d (the stitcher's %d degrees%s)\n", g.turn, g.degrees,
+	    g.reversed ? ", mirrored" : "");
 }
 
 static void
@@ -656,6 +1134,11 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 __attribute__((constructor)) static void
 capture_init(void)
 {
+	int saved = dup(2);
+	if (saved >= 0) {
+		fcntl(saved, F_SETFD, FD_CLOEXEC);
+		hakios_camera_log = saved;
+	}
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {

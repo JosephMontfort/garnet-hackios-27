@@ -57,6 +57,10 @@ SMALL = 4 << 20
 SKIP_EXT = ('.weights', '.weights_nonane', '.metallib', '.mov', '.pcm', '.scnz', '.espresso.net',
             '.espresso.shape', '.caf', '.m4a', '.aiff', '.mp4', '.heic', '.wav', '.art', '.scube',
             '.ds', '.dat', '.bin')
+# ... except Vision's face models (ported from melvincarroz/ios-hyper 49d6b60 for components/faceid):
+# face detectors (anodv4, anodv5), landmarks, capture quality, and faceprints (facerec).
+VISION = 'System/Library/Frameworks/Vision.framework/'
+FACE_MODELS = re.compile(r'^[^/]*(anod|face|landmark|fingerprint_144|goldilocks_144)', re.I)
 # ... but '.dat' and '.bin' are also what these keep the tables in that the user interface is made with:
 # the layouts of the on-screen keyboard, the emoji, the list of public domain suffixes
 DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
@@ -82,11 +86,13 @@ STAGED_APPS = 'private/var/staged_system_apps/'
 ALL_PICTURES = ('System/Library/PrivateFrameworks/ProgressUI.framework/',)
 # ... and asset catalogs: the SF Symbols (UIKit crashes on the first system image without them)
 BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
+# ... and whole, even past SKIP_EXT: ToneLibrary's catalog and alert tones (.caf/.m4r), matching ios-hyper (2026-12-01)
+WHOLE_MODELS = ('System/Library/PrivateFrameworks/ToneLibrary.framework/',)
 # taken whole in principle, but not these: big and of no use until much later
-# (/Library is the wallpapers and a few tables of regional settings, apart from the sounds)
+# (/Library is the wallpapers and a few tables of regional settings; Library/Ringtones/ kept so calls and alarms ring)
 HEALTH = 'System/Library/Health/'
 SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra/',
-               'usr/standalone/', 'Library/Audio/', 'Library/Ringtones/',
+               'usr/standalone/', 'Library/Audio/',
                HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, ...) are not on the way to the screen
@@ -102,8 +108,12 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # manager_createAirPlayHALDriver opens /System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver), and without it airplayd
 # crashed as it started, every 5 s -- its job was dropped then, and audiomxd asked launchd for its service in a loop
 # instead: a core and a half of the two kept busy for nothing, the phone at 85 C (logs of 25.11).
+# BTAudioHALPlugin.driver is also required in /System/Library/Audio/Plug-Ins/HAL/ so audiomxd
+# exposes connected Bluetooth A2DP/HFP headsets as CoreAudio output/input devices instead of
+# keeping playback on the internal speaker.
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
-         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
+         'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/',
+         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
@@ -161,6 +171,10 @@ def wanted_file(path, size):
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
+        if path.startswith(VISION) and FACE_MODELS.search(path[len(VISION):]):
+            return True
+        if path.startswith(WHOLE_MODELS):
+            return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
         if path.endswith('.car'):

@@ -50,6 +50,42 @@
 		apps = <0x15000000>;            // apps_smmu
 		audio-stream = <0x1801 0x0>;    // qcom,msm-audio-ion: iommus
 		wifi-stream = <0x04c0 0x1>;     // qcom,icnss@22800000: iommus = <&apps_smmu 0x4c0 1>
+		camera-stream = <0x0880 0x420>; // msm_cam_smmu_tfe: 0x880/0x8a0/0xc80/0xca0
+	};
+
+	// Camera subsystem (SM7435 / parrot: camcc-parrot.ko, TFE640 + CSID640 + CSIPHY v1.2.3-n16).
+	camera {
+		camcc = <0x0ade0000>;           // clock-controller@ade0000 (qcom,parrot-camcc)
+		ife = <0x0ac62000>;             // qcom,tfe0@ac62000 (TFE640 Top + Bus WM7)
+		csid = <0x0ac62000>;            // qcom,tfe_csid0@ac62000 (shares base with TFE0)
+		csiphy = <0x0ace4000>;          // qcom,csiphy0@ace4000 (CSIPHY0..3 at +0x2000 each)
+		top-gdsc = <0x14004>;           // cam_cc_camss_top_gdsc
+		pll0 = <0x0000>;                // cam_cc_pll0 (Lucid Evo, 1200 MHz, out_even 600 MHz)
+		pll2 = <0x2000>;                // cam_cc_pll2
+		pll0-config = <0x3e 0x44 0x8000 0x20485699 0x00182261 0x32aa299c 0x00008401 0x00000805 0x00000000>;
+		pll2-config = <0x32 0x90008820 0x00890263 0x00000247 0x00000401>;
+		pll0-even-source = <6>;         // cam_cc_pll0_out_even (600 MHz)
+		pll0-odd-source = <6>;          // TFE0 RCG also takes cam_cc_pll0_out_even (600 MHz)
+		pll2-source = <4>;
+		mclk-rcg = <0x8004 0x8024 0x8044 0x8064>;
+		mclk-branch = <0x801c 0x803c 0x805c 0x807c>;
+		csiphy-branch = <0x9020 0x9044 0x9068 0x908c>;
+		csiphy-timer-rcg = <0x9004 0x9028 0x904c 0x9070>;
+		csiphy-timer-branch = <0x901c 0x9040 0x9064 0x9088>;
+		slow-ahb-rcg = <0x0a048>;       // cam_cc_slow_ahb_clk_src
+		camnoc-axi-rcg = <0x13014>;     // cam_cc_camnoc_axi_clk_src
+		cphy-rx-rcg = <0x0c054>;        // cam_cc_cphy_rx_clk_src
+		ife-csid-rcg = <0x0c02c>;       // cam_cc_tfe_0_csid_clk_src
+		ife-rcg = <0x0c004>;            // cam_cc_tfe_0_clk_src
+		cpas-ahb-branch = <0x12004>;    // cam_cc_cpas_ahb_clk
+		camnoc-axi-branch = <0x1302c>;  // cam_cc_camnoc_axi_clk
+		ife-csid-branch = <0x0c044>;    // cam_cc_tfe_0_csid_clk
+		ife-cphy-rx-branch = <0x0c06c>; // cam_cc_tfe_0_cphy_rx_clk
+		ife-branch = <0x0c01c>;         // cam_cc_tfe_0_clk
+		gcc-ahb-branch = <0x36004>;     // gcc_camera_ahb_clk
+		gcc-xo-branch = <0x3601c>;      // gcc_camera_xo_clk
+		gcc-hf-axi-branch = <0x36010>;  // gcc_camera_hf_axi_clk
+		gcc-sf-axi-branch = <0x36014>;  // gcc_camera_sf_axi_clk
 	};
 
 	// IPA v5.2 (qcom,ipa-hw-ver = <0x17> at 0x03e00000; qcom,ipa-cfg-offset = <0x140000>).

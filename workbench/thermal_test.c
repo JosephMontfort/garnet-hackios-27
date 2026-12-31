@@ -64,6 +64,51 @@ main(void)
 	CHECK(th_backlight_cap(0, 6, 600) == 1000 && th_backlight_cap(6, 6, 600) == 600 && th_backlight_cap(3, 6, 600) == 800,
 	    "%u %u %u", th_backlight_cap(0, 6, 600), th_backlight_cap(6, 6, 600), th_backlight_cap(3, 6, 600));
 	CHECK(th_backlight_cap(3, 0, 600) == 1000, "nothing to hold back: full");
+	/* multi-stage CPU/GPU/DDR hysteresis (thermal=3) */
+	{
+		uint32_t s3 = 0, cool = 0;
+
+		/* Normal Android swipe CPU (64 C) stays stage 0 */
+		CHECK(th_domain_target_stage(0, 640, &th_garnet_cpu_thresh) == 0, "cpu 64C -> stage 0");
+		/* Trip stage 1 at 68.0 C, hold between 62.0 and 68.0 C */
+		CHECK(th_domain_target_stage(0, 680, &th_garnet_cpu_thresh) == 1, "cpu 68.0C -> stage 1");
+		CHECK(th_domain_target_stage(1, 650, &th_garnet_cpu_thresh) == 1, "cpu 65.0C holds stage 1");
+		CHECK(th_domain_target_stage(1, 620, &th_garnet_cpu_thresh) == 0, "cpu 62.0C clears to stage 0");
+		/* Dwell=2 requires two cool looks before stepping down */
+		s3 = th_stage_advance(0, 1, &cool, 2, false);
+		CHECK(s3 == 1 && cool == 0, "step up 0->1 immediately");
+		s3 = th_stage_advance(1, 0, &cool, 2, false);
+		CHECK(s3 == 1 && cool == 1, "cool look 1/2 holds stage 1");
+		s3 = th_stage_advance(1, 0, &cool, 2, false);
+		CHECK(s3 == 0 && cool == 0, "cool look 2/2 clears to stage 0");
+		/* Silent sensor holds stage even when target < cur */
+		s3 = th_stage_advance(2, 0, &cool, 1, true);
+		CHECK(s3 == 2 && cool == 0, "silent hold blocks step-down");
+		/* Critical jumps immediately to stage 4 */
+		CHECK(th_domain_target_stage(0, 830, &th_garnet_cpu_thresh) == 4, "cpu 83C -> stage 4");
+		s3 = th_stage_advance(0, 4, &cool, 2, false);
+		CHECK(s3 == 4, "critical jumps straight to stage 4");
+		/* GPU & DDR thresholds & caps */
+		CHECK(th_domain_target_stage(0, 620, &th_garnet_gpu_thresh) == 1, "gpu 62.0C -> gstage 1");
+		CHECK(th_domain_target_stage(1, 590, &th_garnet_gpu_thresh) == 1, "gpu 59.0C holds gstage 1");
+		CHECK(th_domain_target_stage(1, 560, &th_garnet_gpu_thresh) == 0, "gpu 56.0C clears to gstage 0");
+		CHECK(th_domain_target_stage(0, 600, &th_garnet_ddr_thresh) == 0, "ddr 60.0C -> stage 0");
+		CHECK(th_domain_target_stage(0, 780, &th_garnet_ddr_thresh) == 4, "ddr 78C -> stage 4");
+		/* Load-based GPU DVFS target helper */
+		CHECK(th_gpu_dvfs_target_mhz(true, true, 0, 940) == 295, "scr_off always 295 MHz");
+		CHECK(th_gpu_dvfs_target_mhz(false, true, 5000, 940) == 940, "touch/UI hint ramps to cap");
+		CHECK(th_gpu_dvfs_target_mhz(false, false, 100, 734) == 734, "recent GPU submit (<250ms) uses cap");
+		CHECK(th_gpu_dvfs_target_mhz(false, false, 500, 940) == 500, "quiet GPU (250-999ms) drops to 500 MHz");
+		CHECK(th_gpu_dvfs_target_mhz(false, false, 500, 345) == 345, "quiet GPU respects thermal cap <500 MHz");
+		CHECK(th_gpu_dvfs_target_mhz(false, false, 1000, 940) == 295, "idle GPU (>=1000ms) drops to 295 MHz");
+		CHECK(th_stage_gpu_mhz(0, 940) == 940 && th_stage_gpu_mhz(1, 940) == 734 &&
+		    th_stage_gpu_mhz(2, 940) == 600 && th_stage_gpu_mhz(3, 940) == 345 &&
+		    th_stage_gpu_mhz(4, 940) == 295, "gpu stage MHz caps");
+		CHECK(th_stage_gpu_mhz(0, 734) == 734, "gpu cap never exceeds boot max");
+		CHECK(th_stage_cpu_pct(0, 1) == 84 && th_stage_cpu_pct(1, 1) == 82 && th_stage_cpu_pct(0, 4) == 0,
+		    "cpu stage pct caps");
+		CHECK(th_stage_bl_cap(0) == 1000 && th_stage_bl_cap(4) == 550, "stage backlight caps");
+	}
 	printf("thermal_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }

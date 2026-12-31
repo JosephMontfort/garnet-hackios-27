@@ -298,5 +298,16 @@ class AeaMetadata(unittest.TestCase):
         self.assertIsNotNone(handler.redirect_request(request, None, 302, 'Found', {}, 'https://example.com/k.pem'))
 
 
+class SelectSystem(unittest.TestCase):
+    def test_bluetooth_audio_hal_plugin_is_kept(self):
+        sel = load('select-system')
+        for rel in (
+            'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/BTAudioHALPlugin',
+            'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/Info.plist',
+            'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/AirPlayHalogen',
+        ):
+            self.assertTrue(sel.wanted_file(rel, 100_000), rel)
+
+
 if __name__ == '__main__':
     unittest.main()

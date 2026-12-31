@@ -45,7 +45,7 @@ struct isp_lsc {
  * index, Qualcomm's measure: higher is darker) and within that per range of the light's colour
  * temperature.
  */
-#define TUNE_LIGHTS     6
+#define TUNE_LIGHTS     8
 #define TUNE_CCTS       6
 struct isp_tune_set {
 	uint32_t        lights;
@@ -78,11 +78,19 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
+	uint32_t        asked_wait;             /* frames waited for AE's last ask before moving on */
+	bool            wb_started;             /* AWB has snapped onto the scene's light at least once */
+	uint64_t        wb_sequence;            /* sensor frame sequence of the last AWB step */
+	float           wb_to[2];               /* AWB's current target (R, B) */
+	float           wb_neutral;             /* weight of neutral_cells in the last AWB step */
+	float           ev_bias;                /* exposure compensation in EV stops (-4..+4) */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 
 void isp_init(struct isp *isp);
+void isp_reset_sensor(struct isp *isp);
+void isp_sharpen_luma(uint8_t *y, size_t stride, uint32_t width, uint32_t height);
 /*
  * Whether a frame's header is one these functions can read within its lines: RAW10 (format 1), at least 4x4
  * pixels, and each line at least the five bytes of every four pixels long. What the kernel's header says is to
@@ -103,7 +111,7 @@ bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct i
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
  * tuning's reference lights when there is one, a little of the way at a time.
  */
-void isp_awb(struct isp *isp, const struct isp_stats *s);
+void isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s);
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions
  * (rows from first_row to end_row only, for doing it in pieces). NV12: y and uv planes, full range (420f) or video

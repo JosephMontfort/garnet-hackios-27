@@ -101,11 +101,58 @@ dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_
  * what the framebuffer is: sRGB.
  */
 static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
+/* Opt-in boot-arg island=2556|2622|2796|2868 (ported from melvincarroz/ios-hyper):
+ * /product's artwork-device-subtype enables the Dynamic Island artwork.
+ * For 2556/2796, keep the identity's native screen (828x1792 @ 2x, 414x896 pt) so iPhone12,1
+ * UI layout/assets match and Garnet's 43 MiB splash region keeps 100% zero-copy scanout.
+ * Only 2622/2868 switch to full 3x Pro screen emulation (1206x2622 / 1320x2868 @ 3x).
+ * 0 (default): keep the identity's own properties untouched (iPhone12,1 notch). */
+static uint32_t island_subtype;
+
+static int
+island_phone_screen(void)
+{
+	return island_subtype == 2622 || island_subtype == 2868;
+}
+
+static const char *
+island_phone_name(void)
+{
+	switch (island_subtype) {
+	case 2556: return "iPhone 14 Pro";
+	case 2796: return "iPhone 14 Pro Max";
+	case 2622: return "iPhone 18 Pro";
+	case 2868: return "iPhone 18 Pro Max";
+	default:   return "iPhone";
+	}
+}
 
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
 {
 	for (uint32_t i = 0; i < count; i++) {
+		if (island_phone_screen() && str_eq(props[i].name, "artwork-scale-factor") && props[i].length == 4) {
+			dt_prop_u32(w, props[i].name, 3);
+			continue;
+		}
+		if (island_phone_screen() && (str_eq(props[i].name, "product-name") || str_eq(props[i].name, "product-description"))) {
+			dt_prop_str(w, props[i].name, island_phone_name());
+			continue;
+		}
+		if (island_phone_screen() && str_eq(props[i].name, "display-corner-radius") && props[i].length == 8) {
+			uint32_t v[2] = { (island_subtype == 2556 || island_subtype == 2796) ? 110u : 124u, 2u };
+
+			dt_prop(w, props[i].name, v, sizeof(v));
+			continue;
+		}
+		if (str_eq(props[i].name, "artwork-device-subtype") && island_subtype != 0 && props[i].length >= 4) {
+			unsigned char v[8] = { 0 };
+
+			v[0] = (unsigned char)island_subtype;
+			v[1] = (unsigned char)(island_subtype >> 8);
+			dt_prop(w, props[i].name, v, props[i].length <= 8 ? props[i].length : 4);
+			continue;
+		}
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
 			dt_prop(w, props[i].name, "sRGB", 5);
 			continue;

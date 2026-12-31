@@ -2105,8 +2105,8 @@ HM_REFUSES_OUT_LOUD
 	struct {
 		uint64_t hash;
 		hakios_metal_program *prog;
-		uint8_t bytes[64];
-		uint8_t len;
+		uint8_t bytes[256];
+		uint16_t len;
 	} _specFast[32];
 	uint8_t _specFastNext;
 	pthread_mutex_t _specLock;
@@ -3048,7 +3048,7 @@ ca_prof_start(void)
  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
  * With the device the text is there from the first frames (with the static groups off: -[HakiosMetalCommandBuffer initWithHakiosQueue:]).
  */
-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator,faceunlockd"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -6046,7 +6046,7 @@ HM_REFUSES_OUT_LOUD
 	[self hakiosShadow:surface];
 }
 
-static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
+static inline uint8_t hm_clamp8i(int32_t v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 - (void)hakiosConvertYCbCr
 {
@@ -6054,40 +6054,78 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 1);
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
-	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
 	uint8_t *rows = malloc(w * h * 4);
 
 	if (rows == NULL || luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
 		free(rows);
 		return;
 	}
-	for (size_t j = 0; j < h; j++) {
-		const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
-		uint8_t *out = rows + j * w * 4;
+	/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
+	 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
+	 * too, the live wallpaper came out in colours it never had. */
+	if (_ycbcrFormat == (MTLPixelFormat)540) {
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+			const size_t pairW = MIN(w >> 1, cw);
+			size_t i = 0;
 
-		for (size_t i = 0; i < w; i++) {
-			const size_t c = MIN(i / 2, cw - 1) * 2;
-
-			/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
-			 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
-			 * too, the live wallpaper came out in colours it never had. */
-			if (_ycbcrFormat == (MTLPixelFormat)540) {
-				out[4 * i] = cl[c + 1];
-				out[4 * i + 1] = yl[i];
-				out[4 * i + 2] = cl[c];
-				out[4 * i + 3] = 255;
-				continue;
+			for (size_t p = 0; p < pairW; p++, i += 2) {
+				const uint8_t cb = cl[p * 2], cr = cl[p * 2 + 1];
+				out[0] = cr; out[1] = yl[i];     out[2] = cb; out[3] = 255;
+				out[4] = cr; out[5] = yl[i + 1]; out[6] = cb; out[7] = 255;
+				out += 8;
 			}
-			const float y = (yl[i] - yo) * ys, cb = (cl[c] - 128.0f) * cs, cr = (cl[c + 1] - 128.0f) * cs;
-			const float r = y + 2.0f * (1.0f - kr) * cr, b = y + 2.0f * (1.0f - kb) * cb;
-			const float g = (y - kr * r - kb * b) / kg;
+			for (; i < w; i++) {
+				const size_t c = MIN(i >> 1, cw - 1) * 2;
+				out[0] = cl[c + 1]; out[1] = yl[i]; out[2] = cl[c]; out[3] = 255;
+				out += 4;
+			}
+		}
+	} else {
+		/* Fixed-point Q12 YCbCr -> RGBA8 (BT.709 when _ycbcr == 2, else BT.601; full vs video range) */
+		const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
+		const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
+		const int32_t yo = _ycbcrFull ? 0 : 16;
+		const int32_t cy = (int32_t)(ys * 4096.0f + 0.5f);
+		const int32_t cr_r = (int32_t)(2.0f * (1.0f - kr) * cs * 4096.0f + 0.5f);
+		const int32_t cb_b = (int32_t)(2.0f * (1.0f - kb) * cs * 4096.0f + 0.5f);
+		const int32_t cr_g = (int32_t)(-(2.0f * kr * (1.0f - kr) / kg) * cs * 4096.0f - 0.5f);
+		const int32_t cb_g = (int32_t)(-(2.0f * kb * (1.0f - kb) / kg) * cs * 4096.0f - 0.5f);
 
-			out[4 * i] = hm_clamp8(r);
-			out[4 * i + 1] = hm_clamp8(g);
-			out[4 * i + 2] = hm_clamp8(b);
-			out[4 * i + 3] = 255;
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+			const size_t pairW = MIN(w >> 1, cw);
+			size_t i = 0;
+
+			for (size_t p = 0; p < pairW; p++, i += 2) {
+				const int32_t cb = (int32_t)cl[p * 2] - 128, cr = (int32_t)cl[p * 2 + 1] - 128;
+				const int32_t dr = cr_r * cr + 2048, dg = cr_g * cr + cb_g * cb + 2048, db = cb_b * cb + 2048;
+				const int32_t y0 = ((int32_t)yl[i] - yo) * cy;
+				const int32_t y1 = ((int32_t)yl[i + 1] - yo) * cy;
+
+				out[0] = hm_clamp8i((y0 + dr) >> 12);
+				out[1] = hm_clamp8i((y0 + dg) >> 12);
+				out[2] = hm_clamp8i((y0 + db) >> 12);
+				out[3] = 255;
+				out[4] = hm_clamp8i((y1 + dr) >> 12);
+				out[5] = hm_clamp8i((y1 + dg) >> 12);
+				out[6] = hm_clamp8i((y1 + db) >> 12);
+				out[7] = 255;
+				out += 8;
+			}
+			for (; i < w; i++) {
+				const size_t c = MIN(i >> 1, cw - 1) * 2;
+				const int32_t cb = (int32_t)cl[c] - 128, cr = (int32_t)cl[c + 1] - 128;
+				const int32_t y0 = ((int32_t)yl[i] - yo) * cy;
+
+				out[0] = hm_clamp8i((y0 + cr_r * cr + 2048) >> 12);
+				out[1] = hm_clamp8i((y0 + cr_g * cr + cb_g * cb + 2048) >> 12);
+				out[2] = hm_clamp8i((y0 + cb_b * cb + 2048) >> 12);
+				out[3] = 255;
+				out += 4;
+			}
 		}
 	}
 	(void)hakios_metal_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
@@ -6321,9 +6359,15 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	 * its refusal, with the numbers) */
 	if (hakios_metal_texture_replace_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					       (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
-		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
-			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
-			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error());
+		static uint32_t replace_refused;
+		uint32_t n = ++replace_refused;
+
+		if (n <= 8 || n % 500 == 0) {
+			hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied%s\n",
+				 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
+				 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error(),
+				 n > 8 ? " (rate-limited)" : "");
+		}
 	}
 }
 
@@ -7559,6 +7603,33 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 
 /* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
+/*
+ * A direct (non-shadow) IOSurface-backed texture written by the GPU (e.g. cameracaptured's VTMTSComputeFunction
+ * writing plane 0/1 of a 2-plane '420f' preview IOSurface): bump the IOSurface seed on completion so cross-process
+ * shadow consumers (backboardd's format-500 YCbCr shadow) see the new frame instead of caching the first frame forever.
+ */
+static void
+hm_bump_iosurface_seed(HakiosMetalTexture *tex, id<MTLCommandBuffer> cb)
+{
+	IOSurfaceRef surf;
+
+	if (tex == nil || [tex hakiosIsShadow] || [tex iosurfacePlane] != 0) {
+		return;
+	}
+	surf = [tex iosurface];
+	if (surf == NULL) {
+		return;
+	}
+	CFRetain(surf);
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)done;
+		if (IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+			IOSurfaceUnlock(surf, kIOSurfaceLockAvoidSync, NULL);
+		}
+		CFRelease(surf);
+	}];
+}
+
 static void
 hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 {
@@ -7566,7 +7637,11 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 		[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
 		return;
 	}
-	if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]] || ![(HakiosMetalTexture *)t hakiosIsShadow]) {
+	if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]]) {
+		return;
+	}
+	if (![(HakiosMetalTexture *)t hakiosIsShadow]) {
+		hm_bump_iosurface_seed((HakiosMetalTexture *)t, cb);
 		return;
 	}
 	[(HakiosMetalTexture *)t hakiosRefreshShadow];
@@ -7807,9 +7882,9 @@ hm_gmem_off(void)
 	if (bits < 0) {
 		char val[128] = "";
 
-		/* Keep kGmemOrderAll (128) off by default: skipping CACHE_INVALIDATE7 on non-fetch -> fetch doubled steady-state
-		 * ZERO_ROW (1.56-2.06/1k vs 0.83-0.90/1k in AB1/AB2) and globally serialized overlapping triangles in tiles. */
-		bits = 512;
+		/* Keep kGmemOrderAll (128) off by default and kGmemFetchWeight (512) off by default so framebuffer-fetching
+		 * passes (e.g. 6-14 draws with 5-8 fetches taking 50-120 ms in sysmem) run in on-chip GMEM via gmemWeight(). */
+		bits = 0;
 		if (hm_boot_arg_value("metal_gmem_off=", val, sizeof(val))) {
 			bits = atoi(val);
 		}
@@ -7888,6 +7963,10 @@ hm_gmem_max_tiles(void)
 	if (tiles < 0) {
 		char val[64] = "";
 
+		/* No static tile cap by default: on 512 KB GMEM (Adreno 710 / garnet), 828x1792 passes start at
+		 * 56 tiles before likelyTouched narrowing learns the 38-tile layout (so a cap <= 48 traps Pass #1
+		 * in sysmem forever), and 1344x1920 VFX passes are ~4x slower in sysmem (329 ms vs 85 ms). Let
+		 * likelyTouched + measured preferGmem() choose; override with metal_gmem_max_tiles=N if needed. */
 		tiles = 0;
 		if (hm_boot_arg_value("metal_gmem_max_tiles=", val, sizeof(val))) {
 			tiles = atoi(val);
@@ -8662,6 +8741,11 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				sysmemPasses = passes > gmemPasses ? passes - gmemPasses : 0;
 			}
 		}
+		{
+			unsigned fh = 0, fs = 0, ps = 0, gd = 0, nt = 0, vo = 0;
+			hakios_metal_cb_glitch_counts(cb, &fh, &fs, &ps, &gd, &nt, &vo);
+			hm_diag_glitch(fh, fs, ps, gd, nt, vo);
+		}
 		hm_diag_done_attr(now - [self GPUStartTime], passes, draws, dispatches, copies + clears, gmemPasses, tiles,
 		    hakios_metal_cb_binned_passes(cb), sysmemPasses, fetchPasses, gmemPassMs, sysmemPassMs,
 		    hakios_metal_cb_gmem_refusal(cb));
@@ -8997,9 +9081,35 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				const int64_t comp_ns = _cb != NULL ? hakios_metal_cb_completed_at_nanoseconds(_cb) : 0;
 				const double fin_us = fin_ns >= 0 ? (double)fin_ns / 1e3 : -1.0;
 				const double hdl_us = (comp_ns > 0 && fin_ns >= 0) ? (now * 1e9 - (double)(comp_ns + fin_ns)) / 1e3 : -1.0;
-				hm_print("hm_stall: %s cb=%u c2d=%.0fus enc=%.0f def_q=%.0f def_run=%.0f sub=%.0f gpu_w=%.0f def_lag=%.0f q_wait=%.0f fin=%.0f hdl=%.0f p=%u gm=%u dr=%u spec_inf=%u\n",
+				double top_us = 0.0;
+				unsigned top_w = 0, top_h = 0, top_dr = 0, top_ft = 0;
+				int top_tiles = 0;
+				const char *top_why = "";
+				if (_cb != NULL) {
+					const int pn = hakios_metal_cb_pass_time(_cb, 0, NULL, NULL, NULL, NULL, NULL);
+					for (int pi = 0; pi < pn; pi++) {
+						unsigned pk = 0, pw = 0, ph = 0, pdr = 0;
+						double pus = 0.0;
+						hakios_metal_cb_pass_time(_cb, (unsigned)pi, &pk, &pw, &ph, &pdr, &pus);
+						if (pus > top_us) {
+							unsigned pft = 0, pbr = 0;
+							top_us = pus;
+							top_w = pw;
+							top_h = ph;
+							top_dr = pdr;
+							hakios_metal_cb_pass_fetches(_cb, (unsigned)pi, &pft, &pbr);
+							top_ft = pft;
+							top_tiles = hakios_metal_cb_pass_tiles(_cb, (unsigned)pi);
+							top_why = hakios_metal_cb_pass_sysmem_why(_cb, (unsigned)pi);
+							if (top_why == NULL) top_why = "";
+						}
+					}
+				}
+				hm_print("hm_stall: %s cb=%u c2d=%.0fus enc=%.0f def_q=%.0f def_run=%.0f sub=%.0f gpu_w=%.0f def_lag=%.0f q_wait=%.0f fin=%.0f hdl=%.0f p=%u gm=%u dr=%u spec_inf=%u top=%.1fms(%ux%u,dr=%u,ft=%u,t=%d%s%.40s)\n",
 				    getprogname(), (unsigned)_commitSeq, c2d_us, enc_us, def_q_us, def_run_us, sub_us, gpu_w_us,
-				    def_lag_us, real_gpu_us, fin_us, hdl_us, sp, sgm, sd, _specInflightAtCommit);
+				    def_lag_us, real_gpu_us, fin_us, hdl_us, sp, sgm, sd, _specInflightAtCommit,
+				    top_us / 1000.0, top_w, top_h, top_dr, top_ft, top_tiles,
+				    top_why[0] ? ",why=" : "", top_why);
 			}
 		}
 	}
@@ -9344,6 +9454,10 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 		hakios_metal_cb_refuse(cb, why);
 		return NULL;
 	}
+	if ([(HakiosMetalTexture *)object hakiosIsShadow]) {
+		[(HakiosMetalTexture *)object hakiosRefreshShadow];
+		hm_diag_shadow_blit_refresh();
+	}
 	return [(HakiosMetalTexture *)object hakiosTexture];
 }
 
@@ -9360,6 +9474,13 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 
 	if (to == NULL) {
 		return;
+	}
+	if ([(HakiosMetalTexture *)destinationTexture hakiosIsShadow]) {
+		HakiosMetalTexture *written = (HakiosMetalTexture *)destinationTexture;
+		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+			(void)completed;
+			[written hakiosWriteBackShadow];
+		}];
 	}
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
@@ -9833,13 +9954,18 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
-	if ([(HakiosMetalTexture *)texture hakiosIsShadow] && ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
-		HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
-		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			(void)cb;
-			[written hakiosWriteBackShadow];
-			[written release];
-		}];
+	if (texture != nil && [texture isKindOfClass:[HakiosMetalTexture class]] &&
+	    ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
+		if ([(HakiosMetalTexture *)texture hakiosIsShadow]) {
+			HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
+			[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+				(void)cb;
+				[written hakiosWriteBackShadow];
+				[written release];
+			}];
+		} else {
+			hm_bump_iosurface_seed((HakiosMetalTexture *)texture, _commandBuffer);
+		}
 	}
 	if (texture != nil && index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;
@@ -10310,7 +10436,7 @@ hm_spec_small_max(void)
 
 	if (most < 0) {
 		char val[64] = {0};
-		int v = 8;
+		int v = 64;
 
 		if (hm_boot_arg_value("metal_spec_small_max=", val, sizeof(val))) {
 			v = atoi(val);
@@ -10366,8 +10492,8 @@ hm_spec_small_max(void)
  * took 25-27 ms of the GPU in frame after frame once the 64 were spent (tour drw1, 25.11: exactly 64 of them in half a
  * minute of Maps). */
 #define HM_SPEC_QUEUES 4
-static unsigned gHMSpecQueueCount = 2; /* boot-arg metal_spec_queues=1..4 */
-static unsigned gHMSpecInflightMax = 8; /* boot-arg metal_spec_inflight=1..128 (prevent spec_inf=98 A78 storms) */
+static unsigned gHMSpecQueueCount = 3; /* boot-arg metal_spec_queues=1..4 */
+static unsigned gHMSpecInflightMax = 16; /* boot-arg metal_spec_inflight=1..128 (drain VfxXgh/glass bursts without 90+ storms) */
 static uint64_t gHMForegroundUntilNs;   /* monotonic ns until which background spec yields to render/link */
 static volatile int gHMSpecLoad[HM_SPEC_QUEUES];
 
@@ -10387,13 +10513,12 @@ hm_spec_yield_to_foreground(void)
 	/* Yield once or twice (16 ms at most) to a foreground frame or link. While something animates the mark is renewed
 	 * every frame, so a 200 ms bound was paid by every job: the variants an animation needs queued behind the sleeps.
 	 * The queue's QoS is below the render threads', which is what keeps a compile out of their way. */
-	for (unsigned i = 0; i < 2; i++) {
+	{
 		const uint64_t now = (uint64_t)(hm_now() * 1e9);
 		const uint64_t until = __atomic_load_n(&gHMForegroundUntilNs, __ATOMIC_RELAXED);
-		if (now >= until) {
-			break;
+		if (now < until) {
+			usleep(4000);
 		}
-		usleep(8000);
 	}
 }
 
@@ -10454,6 +10579,8 @@ hm_fold_key(NSData *air, const hakios_metal_constant *constants, unsigned count,
 	}
 	h = (h ^ (uint32_t)binding) * 0x100000001b3ull;
 	h = (h ^ length) * 0x100000001b3ull;
+	/* Salt fold-mask cache key for foldable-only control-byte analysis (v2) so stale pre-fix fold files recompute. */
+	h = (h ^ 0x666f6c6432ull) * 0x100000001b3ull;
 	for (const char *c = build != NULL ? build : ""; *c != 0; c++) h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
 	return h;
 }
@@ -10758,7 +10885,7 @@ hm_prewarm_start(void)
 	}
 	hakios_metal_program *found = _program;
 	BOOL start = NO, cheap = NO, capped = NO;
-	const BOOL useFast = _specLength <= 64;
+	const BOOL useFast = _specLength <= 256;
 
 	pthread_mutex_lock(&_specLock);
 	if (useFast) {
@@ -10782,7 +10909,7 @@ hm_prewarm_start(void)
 				const unsigned slot = _specFastNext++ & 31u;
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = found;
-				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].len = (uint16_t)_specLength;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 		} else if (have == nil && [_specialised count] <
@@ -10824,7 +10951,7 @@ hm_prewarm_start(void)
 				const unsigned slot = _specFastNext++ & 31u;
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
-				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].len = (uint16_t)_specLength;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 			pthread_mutex_unlock(&_specLock);
@@ -10849,7 +10976,7 @@ hm_prewarm_start(void)
 				const unsigned slot = _specFastNext++ & 31u;
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
-				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].len = (uint16_t)_specLength;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 			_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
@@ -10936,7 +11063,7 @@ hm_prewarm_start(void)
 					const unsigned slot = _specFastNext++ & 31u;
 					_specFast[slot].hash = fastHash;
 					_specFast[slot].prog = p;
-					_specFast[slot].len = (uint8_t)_specLength;
+					_specFast[slot].len = (uint16_t)_specLength;
 					memcpy(_specFast[slot].bytes, [key bytes], _specLength);
 				}
 				_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
@@ -10966,7 +11093,8 @@ hm_prewarm_start(void)
 	hm_print("specialise: %s: of %u draws %u specialised; by its own program %u (buffer missing or short), %u (the choosing bytes not "
 		 "known yet), %u (their program compiling), %u (%u contents, no more); %u compiled, %llu us each on average\n",
 		 hakios_metal_program_name(_program), all, _specDraws[0], _specDraws[1], _specDraws[2], _specDraws[3], _specDraws[4],
-		 HM_SPEC_MAX, _specCompiled, _specCompiled ? (unsigned long long)(_specCompileNs / _specCompiled / 1000) : 0ull);
+		 hakios_metal_program_stage_words(_program, 1) >= HM_SPEC_BIG_WORDS ? HM_SPEC_MAX : hm_spec_small_max(),
+		 _specCompiled, _specCompiled ? (unsigned long long)(_specCompileNs / _specCompiled / 1000) : 0ull);
 	memset(_specDraws, 0, sizeof(_specDraws));
 	pthread_mutex_unlock(&_specLock);
 }
@@ -12711,6 +12839,93 @@ hm_hang_send_event(id self, SEL cmd, id event)
 	hm_hang_send(self, cmd, event);
 }
 
+/*
+ * How fast is what the main thread just ran on? After 80 ms or more without its run loop sleeping: the CPU it is on,
+ * that core's clock (a chain of dependent adds, one a cycle) and a load from DRAM (a random chase through 8 MB).
+ * 20261225: freezes are SpringBoard computing (5% in the kernel, 40 page faults), in ordinary code.
+ */
+#define HM_CHASE_NODES  (8u * 1024u * 1024u / 64u)
+struct hm_chase_node { struct hm_chase_node *next; char pad[56]; };
+static struct hm_chase_node *hm_chase;
+
+static void
+hm_chase_build(void)
+{
+	uint32_t *order = malloc(HM_CHASE_NODES * sizeof(*order));
+
+	hm_chase = malloc(HM_CHASE_NODES * sizeof(*hm_chase));
+	if (order == NULL || hm_chase == NULL) {
+		free(order);
+		free(hm_chase);
+		hm_chase = NULL;
+		return;
+	}
+	for (uint32_t i = 0; i < HM_CHASE_NODES; i++) order[i] = i;
+	for (uint32_t i = HM_CHASE_NODES - 1; i > 0; i--) {
+		const uint32_t j = arc4random_uniform(i + 1), t = order[i];
+		order[i] = order[j];
+		order[j] = t;
+	}
+	for (uint32_t i = 0; i < HM_CHASE_NODES; i++) hm_chase[order[i]].next = &hm_chase[order[(i + 1) % HM_CHASE_NODES]];
+	free(order);
+}
+
+static void
+hm_speed_say(uint64_t busy_ms, size_t first_cpu)
+{
+	uint64_t x = 0, n = 200000;
+	size_t cpu = 0;
+	unsigned mhz = 0, dram = 0;
+	const uint64_t began = hm_hang_now();
+
+	__asm__ volatile("1: add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n subs %1, %1, #1\n b.ne 1b"
+	    : "+r"(x), "+r"(n) : : "cc");
+	const uint64_t added = hm_hang_now();
+	if (added > began) mhz = (unsigned)(800000ull * 1000 / (added - began));
+	if (hm_chase != NULL) {
+		struct hm_chase_node *volatile at = &hm_chase[arc4random_uniform(HM_CHASE_NODES)];
+		const uint64_t from = hm_hang_now();
+		for (unsigned i = 0; i < 4000; i++) at = at->next;
+		dram = (unsigned)((hm_hang_now() - from) / 4000);
+	}
+	/* each load's value makes the next store's address: with speculative store bypass off (PSTATE.SSBS=0) the load
+	 * after that store waits for the address, and this loop runs several times longer */
+	static volatile uint32_t box[64];
+	uint32_t sum = 1;
+	const uint64_t bypass_from = hm_hang_now();
+	for (uint32_t i = 0; i < 200000; i++) {
+		sum += box[32 + (i & 31)];
+		box[(sum >> 8) & 31] = i;
+	}
+	const unsigned bypass_us = (unsigned)((hm_hang_now() - bypass_from) / 1000);
+	if (__builtin_available(iOS 14.2, *)) pthread_cpu_number_np(&cpu);
+	hm_print("speed: main busy %llu ms on cpu %zu->%zu, core %u MHz, DRAM load %u ns, store-bypass loop %u us\n",
+	    (unsigned long long)busy_ms, first_cpu, cpu, mhz, dram, bypass_us);
+}
+
+static void
+hm_speed_watch(void)
+{
+	static uint64_t woke;
+	static size_t first;
+
+	CFRunLoopObserverRef wake = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopAfterWaiting, true, LONG_MIN,
+	    ^(CFRunLoopObserverRef o __unused, CFRunLoopActivity a __unused) {
+		woke = hm_hang_now();
+		if (__builtin_available(iOS 14.2, *)) pthread_cpu_number_np(&first);
+	});
+	CFRunLoopObserverRef sleeps = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, true, LONG_MAX,
+	    ^(CFRunLoopObserverRef o __unused, CFRunLoopActivity a __unused) {
+		const uint64_t busy = woke != 0 ? (hm_hang_now() - woke) / 1000000 : 0;
+		woke = 0;
+		if (busy >= 80 && busy < 2000) hm_speed_say(busy, first);
+	});
+
+	hm_chase_build();
+	CFRunLoopAddObserver(CFRunLoopGetMain(), wake, kCFRunLoopCommonModes);
+	CFRunLoopAddObserver(CFRunLoopGetMain(), sleeps, kCFRunLoopCommonModes);
+}
+
 __attribute__((constructor)) static void
 hm_hang_init(void)
 {
@@ -12728,6 +12943,7 @@ hm_hang_init(void)
 		if (pthread_create(&watcher, NULL, hm_hang_watch, NULL) == 0) {
 			pthread_detach(watcher);
 			hm_print("hang: sampler on\n");
+			hm_speed_watch();
 		}
 	});
 }

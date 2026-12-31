@@ -1,0 +1,21 @@
+From: HakiOS Garnet Bring-up <hakios@local>
+Subject: [PATCH] vm_apple_protect: propagate KERN_MEMORY_ERROR as clean SIGBUS
+
+When a FairPlay text_crypter page_decrypt callback returns KERN_MEMORY_ERROR
+(stale handle, out-of-bounds offset, or corrupt key), propagate
+KERN_MEMORY_ERROR instead of turning every non-zero status into KERN_ABORTED,
+which otherwise causes an infinite VM page-fault retry loop.
+
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -768,7 +768,7 @@ apple_protect_pager_data_request(
+ 				if (ret != KERN_SUCCESS) {
+ 					/*
+ 					 * Decryption failed: propagate KERN_MEMORY_ERROR for a
+ 					 * clean SIGBUS rather than spinning in KERN_ABORTED retries.
+ 					 */
+-					retval = KERN_ABORTED;
++					retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
+ 					break;
+ 				}
+ 			}

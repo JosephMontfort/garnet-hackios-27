@@ -66,6 +66,9 @@ void hakios_camera_quiesce(void);      /* whatever of them was switched on, off:
  * The phone's speakers (bsd/dev/board/speaker.c): its two Awinic amplifiers, set up as
  * Android's driver sets them up, from Android's own configuration file (see there).
  */
+void hakios_speaker_set_format(uint32_t rate_hz, uint32_t bclk_hz); /* active TDM/I2S rate and bit clock for FS19xx */
+void hakios_speaker_set_fsm(const uint8_t *fsm, uint64_t size);       /* optional vendor fs19xx.fsm preset/calibration */
+bool hakios_speaker_is_fs19xx(void);   /* cached/probed family check so sound.c selects 4x16b TDM for FS19xx only */
 bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
 bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
 bool hakios_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
@@ -154,6 +157,18 @@ void hakios_adsp_apr_events_second(hakios_apr_events_t handler);
 bool hakios_audio_recording_mic(void);
 void hakios_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=1): boot-arg mic=N begins */
 void hakios_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
+void hakios_sound_voice_hold(bool hold); /* pause/resume Darwin playback graph while a voice call owns TDM_SINK/amps */
+void hakios_sound_voice_pins(bool on);   /* enable/disable TDM LPI-GPIO pins during a voice call */
+void hakios_mic_voice_hold(bool hold);   /* pause/resume Darwin capture graph while a voice call owns WCD937x/CODEC_DMA */
+bool hakios_mic_voice_hw(bool on);       /* power WCD937x + SoundWire TX + LPASS TX macro DEC1 for a voice call */
+bool hakios_speaker_voice_route(bool active, bool speakerphone); /* spksw + AW88261 Receiver/Music or FS1945 Handset/Voice */
+void hakios_speaker_voice_telemetry(const char *tag); /* live amp register + spksw GPIO snapshot during a voice call */
+void hakios_mic_voice_telemetry(const char *tag);     /* live LPASS TX macro + SWR2 register snapshot during a voice call */
+void hakios_sound_voice_telemetry(const char *tag);   /* live LPI TDM pin cfg/io + BCLK/FSYNC toggle count during a call */
+void hakios_adsp_gpr_stats(const char *tag);          /* ADSP GPR RX/TX/unsolicited packet counters during a voice call */
+void hakios_voice_dsp_up(void);        /* called after adsp=1 is up: starts voice call audio worker */
+void hakios_voice_dsp_down(void);      /* called before DSP shutdown */
+void hakios_haptic_set_ringing(bool ringing); /* boost sustained haptic intensity during incoming call ringtones */
 #endif
 
 #endif /* _SYS_HAKIOS_AUDIO_H_ */

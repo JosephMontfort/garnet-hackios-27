@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -38,6 +39,12 @@
 
 #if defined(__APPLE__)
 extern uint32_t hakios_thermal_row_cap(uint32_t domain) __attribute__((weak_import));
+extern uint32_t hakios_thermal_gpu_cap_mhz(void) __attribute__((weak_import));
+extern bool hakios_adreno_set_core_mhz(uint32_t mhz) __attribute__((weak_import));
+extern uint32_t hakios_adreno_boot_mhz(void) __attribute__((weak_import));
+extern uint64_t hakios_adreno_last_submit_at(void) __attribute__((weak_import));
+extern uint64_t hakios_adreno_busy_ticks(void) __attribute__((weak_import));
+extern void hakios_ddr_screen_idle(bool idle) __attribute__((weak_import));
 #endif
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);   /* the kernel's log beside the console (input.c) */
@@ -200,11 +207,14 @@ l3_raise(void)
 	if (enabled == 0 && probe == 0) {
 		return;
 	}
-	if (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000) {
-		tell("l3: not this SoC's layout (the cores' EPSS at %#x): left alone\n", hakios_board()->cpufreq.epss);
+	const uint32_t epss = hakios_board()->cpufreq.epss;
+
+	/* SM7325 (0x18590000) and SM7435/Garnet (0x17d90000, qcom,dcvs/l3) both place L3 EPSS at epss - 0x1000. */
+	if (epss != L3_EPSS + 0x1000 && epss != 0x17d91000u) {
+		tell("l3: not this SoC's layout (the cores' EPSS at %#x): left alone\n", epss);
 		return;
 	}
-	base = ml_io_map(L3_EPSS, 0x1000);
+	base = ml_io_map(epss - 0x1000u, 0x1000);
 	for (uint32_t row = 0; row < CPUFREQ_HW_ROWS; row++) {
 		uint32_t khz = cpufreq_hw_khz(*(volatile uint32_t *)(base + cpufreq_hw_row(l3, row)));
 
@@ -524,6 +534,12 @@ static struct gov_group {
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+static uint32_t gov_screen_idle;                /* 1 while panel is OFF (hw.backlight.power == 0) */
+static int park_wake;                           /* woken on screen-on so idle 100ms sleep exits immediately */
+#if defined(__APPLE__)
+static uint32_t gpu_dvfs_en = 1;                /* boot-arg gpu_dvfs=0 disables load-based GPU PLL scaling */
+static uint32_t gpu_dvfs_mhz;
+#endif
 
 /* running totals for the display driver's stall lines: per group, the sum over looks of its cores' mean busy % */
 static uint64_t gov_stat_busy[2], gov_stat_looks;
@@ -539,11 +555,72 @@ hakios_cpufreq_stats(uint64_t *looks, uint64_t busy[2], uint32_t mhz[2])
 	}
 }
 
-/* the lowest row of G at gov_hint_pct of its top speed or more */
+/* the lowest row of G at its touch/animation-boost floor % of top speed or more:
+ * cap the little cluster (d == 0, A55) at 75% (~1497 MHz, 82 mW/core vs 150 mW/core at 1958 MHz,
+ * fast enough that backboardd on cpu 0..3 does not stall CPU encoding) and the big cluster
+ * (d >= 1, A78) at 75% (~1900 MHz, 691 mW/core vs 1177 mW/core at 2.4 GHz: 41% less power);
+ * real CPU saturation still scales either cluster to 100% automatically via need / GOV_UP_BUSY. */
+static uint32_t
+gov_target_hint_pct(const struct gov_group *g)
+{
+	uint32_t pct = MIN(gov_hint_pct, 100u);
+
+	if (CPUFREQ_GROUPS > 1 && gov[1].base != 0) {
+		/* Little cluster (A55) capped at 75% (~1497 MHz); big cluster (A78) at 85% (~2054 MHz, matching stock Android swipe). */
+		const uint32_t cap = (g == &gov[0]) ? 75u : 85u;
+		if (pct > cap) {
+			pct = cap;
+		}
+	}
+	return pct;
+}
+
+/*
+ * Load-based Adreno 710 GPU DVFS target (MHz), bounded by thermal cap_mhz.
+ * Serialized UI rendering (backboardd CPU encode + GPU render) caps gpu_busy_pct around 40-55%
+ * even while dropping frames to 20 FPS, so high clocks must engage well below 65-90% busy,
+ * matching Garnet stock KGSL (which boosts straight to 940 MHz on swipe at ~23% busy and drops
+ * to 295 MHz when truly idle).
+ */
+static uint32_t
+cpufreq_gpu_dvfs_target_mhz(bool scr_off, bool active, uint64_t idle_ms, uint32_t busy_pct, uint32_t cap_mhz)
+{
+	uint32_t cap = cap_mhz < 295u ? 295u : cap_mhz;
+
+	if (scr_off || idle_ms >= 200u) {
+		return 295u;
+	}
+	if (active) {
+		/* Touch or active animation: hold 734 MHz for light frames and jump to cap (940 MHz) at >=25% busy. */
+		return (busy_pct >= 25u) ? cap : MIN(cap, 734u);
+	}
+	if (busy_pct >= 35u) {
+		return cap;
+	}
+	if (busy_pct >= 20u) {
+		return MIN(cap, 734u);
+	}
+	if (idle_ms < 50u || busy_pct >= 12u) {
+		/* Fresh GPU submit (<50 ms) never cold-starts at 345 MHz: warm-start at 600 MHz without thermal camping. */
+		return MIN(cap, 600u);
+	}
+	if (busy_pct >= 5u) {
+		return MIN(cap, 500u);
+	}
+	return MIN(cap, 345u);
+}
+
+/* Drop DDR vote to DDR_REST only on screen-off or true idle (not during active animations). */
+static bool
+cpufreq_want_ddr_rest(bool scr_off, bool active, uint64_t idle_ms, uint32_t gpu_busy_pct, uint32_t a78_most)
+{
+	return scr_off || (!active && idle_ms >= 200u && gpu_busy_pct < 10u && a78_most < 30u);
+}
+
 static void
 gov_hint_row(struct gov_group *g)
 {
-	const uint32_t pct = MIN(gov_hint_pct, 100u);
+	const uint32_t pct = gov_target_hint_pct(g);
 
 	for (g->hint_row = 0; g->hint_row < g->top && g->khz[g->hint_row] < g->khz[g->top] / 100 * pct; g->hint_row++) {
 	}
@@ -608,8 +685,9 @@ gov_start(void)
 		g->top = g->rows - 1;
 		g->boot_floor = 0;
 		if (had[d] != board->cpufreq.domain_cores[d]) {
-			/* Keep boot cluster (shared with loader core) >= ~1.1 GHz so polled flash reads never starve. */
-			for (g->boot_floor = 0; g->boot_floor < g->top && g->khz[g->boot_floor] < 1100000u; g->boot_floor++) {
+			/* Keep boot cluster (shared with loader core) >= ~800 MHz (row 1, 32 mW vs 52 mW at 1.1 GHz)
+			 * so polled flash reads stay responsive without pinning A55 out of its low-power band. */
+			for (g->boot_floor = 0; g->boot_floor < g->top && g->khz[g->boot_floor] < 800000u; g->boot_floor++) {
 			}
 		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
@@ -621,6 +699,9 @@ gov_start(void)
 		    g->cores, had[d] != board->cpufreq.domain_cores[d] ? ", shared-boot" : "",
 		    g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000, g->khz[g->boot_floor] / 1000);
 	}
+	if (gov[0].base != 0 && CPUFREQ_GROUPS > 1 && gov[1].base != 0) {
+		gov_hint_row(&gov[0]);
+	}
 }
 
 /* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
@@ -630,12 +711,75 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* Current governor-requested MHz for one group (0: not governed). */
+uint32_t hakios_cpufreq_group_mhz(uint32_t domain);
+uint32_t
+hakios_cpufreq_group_mhz(uint32_t domain)
+{
+	if (domain >= CPUFREQ_GROUPS || gov[domain].base == 0) {
+		return 0;
+	}
+	return gov[domain].khz[gov[domain].row] / 1000u;
+}
+
+/*
+ * Immediate screen-off idle / screen-on boost transition (called from thermal.c when
+ * hw.backlight.power flips 1<->0). Never drops shared boot cluster below boot_floor so
+ * polled UFS/modem/audio keep running cleanly.
+ */
+void hakios_cpufreq_screen_idle(bool idle);
+void
+hakios_cpufreq_screen_idle(bool idle)
+{
+	os_atomic_store(&gov_screen_idle, idle ? 1u : 0u, relaxed);
+	if (!idle) {
+		thread_wakeup(&park_wake);
+	}
+	if (!gov_on) {
+		return;
+	}
+	if (!idle) {
+		hakios_cpufreq_hint();
+	}
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		struct gov_group *g = &gov[d];
+		uint32_t want;
+
+		if (g->base == 0) {
+			continue;
+		}
+		if (idle) {
+			want = 0;
+		} else {
+			if (g->hint_pct != gov_target_hint_pct(g)) {
+				gov_hint_row(g);
+			}
+			want = MAX(g->hint_row, g->boot_floor);
+		}
+#if defined(__APPLE__)
+		if (hakios_thermal_row_cap != NULL) {
+			const uint32_t cap = hakios_thermal_row_cap(d);
+			if (cap < want) {
+				want = cap;
+			}
+		}
+#endif
+		if (want > g->top) {
+			want = g->top;
+		}
+		gov_set(g, want);
+		g->down_looks = 0;
+		g->down_most = 0;
+	}
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
 {
+	const bool scr_idle = os_atomic_load(&gov_screen_idle, relaxed) != 0;
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
-	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	const bool moving = !scr_idle && hint != 0 && mach_absolute_time() - hint < gov_hint_span;
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -655,21 +799,26 @@ gov_look(const uint32_t *busy)
 		if (d < 2 && n != 0) {
 			os_atomic_add(&gov_stat_busy[d], (uint64_t)(sum / n), relaxed);
 		}
-		/* what the busiest core did, at the speed it had, with room to spare */
-		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
-		for (want = 0; want < g->top && g->khz[want] < need; want++) {
-		}
-		if (most >= GOV_UP_BUSY) {
-			want = g->top;
-		}
-		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
-			gov_hint_row(g);
-		}
-		if (moving && want < g->hint_row) {
-			want = g->hint_row;
-		}
-		if (want < g->boot_floor) {
-			want = g->boot_floor;
+		if (scr_idle) {
+			/* Drop all clusters to row 0 (691 MHz, 26 mW/core A55) while screen is off. */
+			want = 0;
+		} else {
+			/* what the busiest core did, at the speed it had, with room to spare */
+			need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
+			for (want = 0; want < g->top && g->khz[want] < need; want++) {
+			}
+			if (most >= GOV_UP_BUSY) {
+				want = g->top;
+			}
+			if (g->hint_pct != gov_target_hint_pct(g)) {
+				gov_hint_row(g);
+			}
+			if (moving && want < g->hint_row) {
+				want = g->hint_row;
+			}
+			if (want < g->boot_floor) {
+				want = g->boot_floor;
+			}
 		}
 #if defined(__APPLE__)
 		if (hakios_thermal_row_cap != NULL) {
@@ -738,8 +887,14 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	for (;;) {
 		uint64_t now, least = 100;
 		uint32_t busy_of[32] = { 0 };
+		const bool scr_idle_wait = os_atomic_load(&gov_screen_idle, relaxed) != 0;
 
-		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		if (scr_idle_wait) {
+			assert_wait_timeout(&park_wake, THREAD_UNINT, 100, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		}
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
@@ -764,6 +919,93 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				    gov[1].base != 0 ? gov[1].khz[gov[1].row] / 1000u : 0u);
 			}
 		}
+#if defined(__APPLE__)
+		if (gpu_dvfs_en && hakios_adreno_set_core_mhz != NULL && hakios_adreno_last_submit_at != NULL) {
+			static bool dvfs_arg_parsed;
+			static uint64_t gpu_win_at, gpu_win_ticks;
+			static uint32_t gpu_busy_pct, gpu_down_cnt, ddr_idle_cnt;
+			if (!dvfs_arg_parsed) {
+				dvfs_arg_parsed = true;
+				PE_parse_boot_argn("gpu_dvfs", &gpu_dvfs_en, sizeof(gpu_dvfs_en));
+			}
+			if (gpu_dvfs_en) {
+				const bool scr_off = os_atomic_load(&gov_screen_idle, relaxed) != 0;
+				const uint64_t hint_at = os_atomic_load(&gov_hint_at, relaxed);
+				const bool active = !scr_off && hint_at != 0 && (now - hint_at) < gov_hint_span;
+				const uint64_t sub = hakios_adreno_last_submit_at();
+				uint64_t idle_ns = 2000000000ull;
+				if (sub != 0 && now >= sub) {
+					absolutetime_to_nanoseconds(now - sub, &idle_ns);
+				}
+				const uint64_t idle_ms = idle_ns / 1000000ull;
+				bool win_ready = false;
+
+				if (hakios_adreno_busy_ticks != NULL) {
+					uint64_t cur_ticks = hakios_adreno_busy_ticks();
+					if (gpu_win_at == 0) {
+						gpu_win_at = now;
+						gpu_win_ticks = cur_ticks;
+					} else {
+						uint64_t win_ns = 0;
+						absolutetime_to_nanoseconds(now - gpu_win_at, &win_ns);
+						if (win_ns >= 16000000ull) {
+							uint64_t dticks = cur_ticks >= gpu_win_ticks ? (cur_ticks - gpu_win_ticks) : 0;
+							uint64_t dms = win_ns / 1000000ull;
+							uint64_t pct = (dms != 0) ? (dticks * 100ull) / (dms * 19200ull) : 0;
+							gpu_busy_pct = (uint32_t)(pct > 100u ? 100u : pct);
+							gpu_win_at = now;
+							gpu_win_ticks = cur_ticks;
+							win_ready = true;
+						}
+					}
+				} else {
+					gpu_busy_pct = (idle_ms < 100u) ? 50u : 0u;
+					win_ready = true;
+				}
+				uint32_t cap = (hakios_thermal_gpu_cap_mhz != NULL) ? hakios_thermal_gpu_cap_mhz() : 0u;
+				if (cap == 0 && hakios_adreno_boot_mhz != NULL) {
+					cap = hakios_adreno_boot_mhz();
+				}
+				if (cap >= 295u) {
+					const uint32_t want_gpu = cpufreq_gpu_dvfs_target_mhz(scr_off, active, idle_ms, gpu_busy_pct, cap);
+					if (want_gpu > gpu_dvfs_mhz || scr_off || cap < gpu_dvfs_mhz) {
+						gpu_down_cnt = 0;
+						if (want_gpu != gpu_dvfs_mhz && hakios_adreno_set_core_mhz(want_gpu)) {
+							gpu_dvfs_mhz = want_gpu;
+						}
+					} else if (want_gpu < gpu_dvfs_mhz && win_ready) {
+						/* ~128 ms hysteresis (8 x 16 ms windows) before stepping down so multi-frame animations stay smooth. */
+						if (++gpu_down_cnt >= 8u) {
+							gpu_down_cnt = 0;
+							if (hakios_adreno_set_core_mhz(want_gpu)) {
+								gpu_dvfs_mhz = want_gpu;
+							}
+						}
+					} else if (want_gpu == gpu_dvfs_mhz) {
+						gpu_down_cnt = 0;
+					}
+				}
+				/* Drop DDR vote to DDR_REST only on screen-off or sustained real idle (~180 ms); restore immediately on activity. */
+				if (hakios_ddr_screen_idle != NULL) {
+					uint32_t a78_most = 0;
+					if (CPUFREQ_GROUPS > 1 && gov[1].base != 0) {
+						for (unsigned int ci = 0; ci < 32; ci++) {
+							if ((gov[1].cores >> ci) & 1u) {
+								a78_most = MAX(a78_most, busy_of[ci]);
+							}
+						}
+					}
+					const bool want_ddr_rest = cpufreq_want_ddr_rest(scr_off, active, idle_ms, gpu_busy_pct, a78_most);
+					if (!want_ddr_rest) {
+						ddr_idle_cnt = 0;
+						hakios_ddr_screen_idle(false);
+					} else if (scr_off || (win_ready && ++ddr_idle_cnt >= 11u)) {
+						hakios_ddr_screen_idle(true);
+					}
+				}
+			}
+		}
+#endif
 		if (!parking) {
 			/* (no parking: the governor alone) */
 		} else if (parked && least >= PARK_BUSY) {

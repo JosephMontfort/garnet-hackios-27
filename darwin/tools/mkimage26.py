@@ -30,6 +30,7 @@ as on 16.5 (enough for the restore-mode boot of the first probes, not for a norm
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
+import json
 import os
 import plistlib
 import re
@@ -127,7 +128,7 @@ METAL = False
 # every incoming message is parsed in, aborted at each start without its categorization model (MCCKitCategorization's
 # BlackPearl.mlpackage weight.bin, 3.2 MB, left out as a model), and fileindexerd read no FileProvider defaults
 # (default_factors_COREOS_FPFS_*_fbs.bin, 2 and 16 KB, left out as .bin). The applications' models likewise (5 MB).
-FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm', '.heic')
+FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm')
 # ... and of the parts of /System/Library select-system.py leaves out for the RAM disk (SKIP_SYSTEM_LIBRARY), those that
 # are small, 0.4 GB together. The notification bundles among them: safetyalertsd makes its settings from the strings of
 # UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle, and without the bundle a nil went into a dictionary and it
@@ -149,8 +150,14 @@ def flash_resource(sel, rel):
     if lproj and lproj.group(1) not in sel.KEEP_LANG:
         return False
     if rel.startswith('Applications/'):
+        app = rel.split('/')[1]
+        if (app.endswith('PosterApp.app') or app in ('AegirProxyApp.app', 'EmojiPoster.app', 'GradientPoster.app')) \
+                and rel.lower().endswith('.heic'):
+            return True
         return '.mlmodelc/' in rel
     if rel.startswith(FLASH_SYSTEM_LIBRARY):
+        return True
+    if rel.startswith(sel.WHOLE_MODELS):
         return True
     return rel.startswith(sel.FRAMEWORKS) and not rel.endswith('.metallib') and \
         not rel.lower().endswith(FLASH_LEFT_OUT_EXT)
@@ -159,7 +166,7 @@ def flash_resource(sel, rel):
 def pruned(rel):
     if rel.startswith('Applications/'):
         app = rel.split('/')[1]
-        return app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS
+        return (not METAL and app.endswith('PosterApp.app')) or app[:-len('.app')] in PRUNED_APPS
     if rel.startswith(PRUNED_PATHS):
         return True
     if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
@@ -592,6 +599,42 @@ def main():
     if not minimal:
         package_prefix()
         modem_firmware()
+        # Face ID Vision CPU face model weights (ported from melvincarroz/ios-hyper 49d6b60):
+        # iPhone12,1 iOS 27 IPSW carries only ANE weights (*.H12.espresso.hwx) for faceprint/landmarks;
+        # copy the matching CPU weights from iOS 16.5 Vision.framework (external/faceid/build.sh or FACEID_V165=DIR).
+        v165_env = os.environ.get('FACEID_V165')
+        v165 = v165_env or next(
+            (d for d in (os.path.join(os.environ.get('EXT') or os.path.join(os.environ.get('XNUDEPS', '/nonexistent'), 'external'),
+                                      'faceid/Vision.framework'),
+                         os.path.join(os.path.dirname(REPO),
+                                      'hakios-xnu-kernel/sysimage/rootfs/System/Library/Frameworks/Vision.framework'))
+             if os.path.isdir(d)), '')
+        if v165_env and v165_env != 'none' and not os.path.isdir(v165_env):
+            raise SystemExit(f'mkimage26: FACEID_V165={v165_env} is not a directory')
+        if v165 != 'none' and not os.path.isdir(v165):
+            print('mkimage26: WARNING: no iOS 16.5 Vision CPU face weights found; run external/faceid/build.sh '
+                  '(or set FACEID_V165=DIR) for Face ID faceprint weights', file=sys.stderr)
+        vision = os.path.join(WORK, 'System/Library/Frameworks/Vision.framework')
+        added = 0
+        for name in sorted(os.listdir(vision)) if os.path.isdir(v165) and os.path.isdir(vision) else []:
+            if not (name.endswith('.espresso.net') and re.match(r'(anod|face|landmark)', name, re.I)):
+                continue
+            try:
+                with open(os.path.join(vision, name)) as f:
+                    storage = json.load(f).get('storage') or ''
+            except (OSError, ValueError):
+                continue
+            if not storage or '/' in storage or os.path.exists(os.path.join(vision, storage)):
+                continue
+            stem = storage.split('.espresso.')[0]
+            for suffix in ('.espresso.weights_nonane', '.espresso.weights'):
+                src_w = os.path.join(v165, stem + suffix)
+                if os.path.isfile(src_w):
+                    shutil.copy2(src_w, os.path.join(vision, storage))
+                    added += 1
+                    break
+        if added:
+            print(f'mkimage26: {added} Vision CPU face model weight(s) copied from {v165}')
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue

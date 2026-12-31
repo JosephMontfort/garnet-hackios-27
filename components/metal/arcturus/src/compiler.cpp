@@ -1830,34 +1830,113 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
     mask->assign(length, 0);
     std::vector<nir_def*> work;
     std::set<nir_def*> seen;
-    auto want = [&](nir_src& src) {
-        if (seen.insert(src.ssa).second) work.push_back(src.ssa);
+    auto wantDef = [&](nir_def* def) {
+        if (def != nullptr && seen.insert(def).second) work.push_back(def);
     };
+    auto want = [&](nir_src& src) { wantDef(src.ssa); };
     nir_foreach_function_impl(impl, t.nir) {
+        // Optimistic fixed-point dataflow: a value is foldable by specialising UBO `binding` iff every non-cyclic
+        // leaf in its SSA slice is a compile-time constant or a load from UBO `binding`. Per-pixel branches such as
+        // Liquid Glass SDF comparisons (`sdf(fragCoord, ubo.boxSize) < 0`) depend on fragment inputs and cannot fold
+        // away; excluding them stops continuous animation floats from thrashing the specialisation cache.
+        nir_index_ssa_defs(impl);
+        std::vector<uint8_t> foldable(impl->ssa_alloc, 1);
+        auto isFoldable = [&](nir_def* d) -> bool {
+            return d != nullptr && d->index < foldable.size() && foldable[d->index] != 0;
+        };
+        auto evalInstr = [&](nir_instr* instr) -> bool {
+            switch (instr->type) {
+            case nir_instr_type_load_const:
+            case nir_instr_type_undef:
+                return true;
+            case nir_instr_type_alu: {
+                nir_alu_instr* alu = nir_instr_as_alu(instr);
+                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+                    // Exclude float-typed ALU inputs (e.g. `ubo.blurRadius > 0.0h`, `ubo.alpha != 0.0f`):
+                    // continuous animation floats change bit patterns every frame and thrash the
+                    // specialisation cache (90+ redundant compiles in Control Center / Liquid Glass),
+                    // while real uber-shader feature flags (`VfxXgh`) are integer/boolean/enum ops.
+                    if (nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[i]) == nir_type_float) return false;
+                    if (!isFoldable(alu->src[i].src.ssa)) return false;
+                }
+                return true;
+            }
+            case nir_instr_type_phi: {
+                nir_phi_instr* phi = nir_instr_as_phi(instr);
+                nir_foreach_phi_src(ps, phi) {
+                    if (!isFoldable(ps->src.ssa)) return false;
+                }
+                return true;
+            }
+            case nir_instr_type_intrinsic: {
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(in->src[0]) &&
+                    nir_src_as_uint(in->src[0]) == binding) {
+                    return isFoldable(in->src[1].ssa);
+                }
+                return false;
+            }
+            default:
+                return false;
+            }
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    nir_def* def = nir_instr_def(instr);
+                    if (def == nullptr || def->index >= foldable.size() || foldable[def->index] == 0) continue;
+                    if (!evalInstr(instr)) {
+                        foldable[def->index] = 0;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Seed foldable branches (and foldable halves of short-circuitable boolean iand/ior/bcsel guards such as
+        // `if (ubo.enable && fragCond)`) as well as foldable memory-access offsets.
+        std::set<nir_def*> rootVisited;
+        auto wantCond = [&](auto&& self, nir_def* d) -> void {
+            if (d == nullptr || !rootVisited.insert(d).second) return;
+            if (isFoldable(d)) {
+                wantDef(d);
+                return;
+            }
+            nir_instr* parent = d->parent_instr;
+            if (parent->type != nir_instr_type_alu) return;
+            nir_alu_instr* alu = nir_instr_as_alu(parent);
+            if (d->bit_size == 1 && (alu->op == nir_op_iand || alu->op == nir_op_ior || alu->op == nir_op_inot)) {
+                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) self(self, alu->src[i].src.ssa);
+            } else if (alu->op == nir_op_bcsel && isFoldable(alu->src[0].src.ssa)) {
+                wantDef(alu->src[0].src.ssa);
+            }
+        };
         nir_foreach_block(block, impl) {
-            // what a branch or a loop's exit is decided by
-            if (nir_if* branch = nir_block_get_following_if(block)) want(branch->condition);
-            // what a memory access's address is computed from (an offset into the buffer itself among them)
+            if (nir_if* branch = nir_block_get_following_if(block)) wantCond(wantCond, branch->condition.ssa);
             nir_foreach_instr(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                auto wantAddr = [&](nir_src& s) {
+                    if (isFoldable(s.ssa)) want(s);
+                };
                 switch (in->intrinsic) {
                 case nir_intrinsic_load_ubo:
                 case nir_intrinsic_load_ssbo:
-                    want(in->src[0]);
-                    want(in->src[1]);
+                    wantAddr(in->src[0]);
+                    wantAddr(in->src[1]);
                     break;
                 case nir_intrinsic_store_ssbo:
-                    want(in->src[1]);
-                    want(in->src[2]);
+                    wantAddr(in->src[1]);
+                    wantAddr(in->src[2]);
                     break;
                 case nir_intrinsic_load_global:
                 case nir_intrinsic_load_scratch:
-                    want(in->src[0]);
+                    wantAddr(in->src[0]);
                     break;
                 case nir_intrinsic_store_global:
                 case nir_intrinsic_store_scratch:
-                    want(in->src[1]);
+                    wantAddr(in->src[1]);
                     break;
                 default:
                     break;

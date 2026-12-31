@@ -1602,8 +1602,12 @@ ft3683g_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			__atomic_store_n(&busy, false, __ATOMIC_SEQ_CST);
 		}
-		assert_wait_timeout((event_t)&sleep_event, THREAD_UNINT, poll_us, NSEC_PER_USEC);
-		thread_block(THREAD_CONTINUE_NULL);
+		{
+			extern uint32_t hakios_backlight_power_state(void) __attribute__((weak_import));
+			uint32_t wait_us = (hakios_backlight_power_state != NULL && hakios_backlight_power_state() == 0) ? 50000u : poll_us;
+			assert_wait_timeout((event_t)&sleep_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	release_all();
 	thread_terminate(current_thread());

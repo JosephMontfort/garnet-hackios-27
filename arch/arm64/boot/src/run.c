@@ -165,6 +165,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int camera_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
+	island_subtype = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
@@ -173,6 +174,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	dsu_log_disabled = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "island=") && (c == pi.cmdline || c[-1] == ' ')) {
+			uint32_t v = 0;
+			for (const char *p = c + 7; *p >= '0' && *p <= '9'; p++) {
+				v = v * 10u + (uint32_t)(*p - '0');
+			}
+			island_subtype = (v == 2556 || v == 2622 || v == 2796 || v == 2868) ? v : 0;
+		}
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
@@ -448,9 +456,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
 	 * and the size the kernel's display reports (MiniIOMobileFramebuffer), whatever the panel really is
 	 */
-	dt_prop_u32(&w, "display-scale", id.scale);
+	dt_prop_u32(&w, "display-scale", island_phone_screen() ? 3u : id.scale);
 	{
 		uint32_t size[2] = { id.width, id.height };
+		/* Only 2622/2868 override display-size; 2556/2796 keep native 828x1792@2x for
+		 * correct iPhone12,1 icon/dialpad layout and Garnet splash-zc zero-copy scanout. */
+		if (island_subtype == 2622) {
+			size[0] = 1206u; size[1] = 2622u;
+		} else if (island_subtype == 2868) {
+			size[0] = 1320u; size[1] = 2868u;
+		}
 		dt_prop(&w, "display-size", size, sizeof(size));
 	}
 	dt_prop_u32(&w, "display-rotation", 0);

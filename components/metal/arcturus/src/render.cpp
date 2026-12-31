@@ -3978,9 +3978,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
         gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
+    if (fsb->nullMask != 0) counts_.nullTexDraws++;
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
+        if (open_->preBlits.size() != 0) {
+            ensureCcuSysmem();
+            appendStream(stream_, open_->preBlits);
+            open_->preBlits.clear();
+        }
         appendStream(stream_, open_->sysStream);
         open_->sysStream.clear();
         open_->bodies.clear();
@@ -3990,6 +3996,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmemWhy_ = gmemWhy;
         joins = false;
         open_->goesOn = true;
+        counts_.passSplits++;
+        if (open_->pass.depth != nullptr || open_->pass.stencil != nullptr) counts_.gmemDepthDrops++;
     }
     auto isDirtyCcu = [&](const Buffer* buf) -> bool {
         if (buf == nullptr) return false;
@@ -4019,6 +4027,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (joins && dirtyHit) {
         gmemWhy_ = "flushing deferred CCU writes for sampled or loaded target";
+        open_->goesOn = true;
+        counts_.passSplits++;
+        if (open_->gmem && (open_->pass.depth != nullptr || open_->pass.stencil != nullptr)) counts_.gmemDepthDrops++;
         closePass(true);
         joins = false;
     } else if (!joins) {
@@ -4035,10 +4046,6 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } else if (options.gmem && gmem_) {
         gmem = render::gmemPlan(pass, &plan, &gmemWhy_, ~0u, (gmemOff_ & kGmemSquareBins) != 0) && tileable;
         if (!tileable) gmemWhy_ = gmemWhy;
-        if (gmem && gmemMaxTiles_ != 0 && plan.samples <= 1 && plan.tiles() > gmemMaxTiles_) {
-            gmem = false;
-            gmemWhy_ = "more tiles than gmemMaxTiles";
-        }
         if (gmem && plan.samples > 1) {
             // A multisample pass in tiles whatever its draws (turnip's fallback_use_bypass: never sysmem with MSAA): in
             // sysmem every sample goes through memory -- Maps' 4x pass, its screen's colour, depth and stencil, 34 ms a
@@ -4080,8 +4087,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 // encodes. One that comes out light after all is drawn in tiles this once, as the bar's other side of
                 // the same guess.
             } else if (peak != 0 && peak < effMin && !(gmemOff_ & kGmemAlwaysDual)) {
-                // Passes whose peak never cleared effMin should encode once in sysmem rather than paying 2x CPU
-                // double-encoding on every frame; likeVerdict will promote them if sysmem turns out slow.
+                // Passes whose peak never cleared effMin encode once in sysmem rather than paying 2x CPU
+                // double-encoding on every frame; likeVerdict promotes them if sysmem turns out slow.
                 gmem = false;
                 gmemWhy_ = "its like weighed " + std::to_string(last) + " lately (draws, fetching ones weighted)";
             } else {
@@ -4108,8 +4115,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // iconservicesagent (a cleared depth, the coverage attachments touched now and then), Settings' icon drawn
         // without its background (28.11; with metal_gmem_off=65536 whole, and with this: whole, CoreAnimation's own
         // passes, which have no depth, still narrowed)
+        bool awaitingLikelyLearn = false;
         if (gmem && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr && !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
             uint32_t likely = queue_.likelyTouched(kind, ordinal), attached = 0;
+            awaitingLikelyLearn = (likely == ~0u);
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 if (t == nullptr) continue;
@@ -4133,6 +4142,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 narrow.dead = dead & narrow.unplanned;
                 plan = narrow;
             }
+        }
+        // Apply gmemMaxTiles_ after likelyTouched narrowing, skipping Pass #1 (awaitingLikelyLearn) so
+        // an un-narrowed first sighting (e.g. 56 tiles before narrowing to 38) still records likelyTouched.
+        if (gmem && gmemMaxTiles_ != 0 && !awaitingLikelyLearn && plan.samples <= 1 && plan.tiles() > gmemMaxTiles_) {
+            gmem = false;
+            dual = false;
+            promoted = false;
+            tunedChoice = false;
+            gmemWhy_ = "more tiles than gmemMaxTiles";
         }
     }
     Piece passTable;
@@ -4531,6 +4549,37 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
     for (const Texture* t : b.textures) {
         if (t == nullptr || t->staging() == nullptr || !t->takeStale()) continue;
         const render::BlitRect all{0, 0, t->width(), t->height()};
+        if (open_ != nullptr && open_->gmem) {
+            // Hoist read-only UBWC staging->compressed copies ahead of an open GMEM/dual pass instead of
+            // calling closePass(true) mid-pass: closing a GMEM pass discards bin-only Depth32Float_Stencil8
+            // (causing Photos thumbnails drawn afterwards to fail depth tests against stale sysmem depth)
+            // and drops StoreAction::kDontCare memoryless attachments (backboardd morph glitches).
+            std::string why;
+            Piece table;
+            if (!piece(render::kTableBytes, &table, &why)) {
+                t->markStale();
+                return fail(std::string("no memory for the copy's table: ") + why);
+            }
+            static thread_local pm4::Stream added;
+            added.clear();
+            if (!render::encodeBlit(added, *t->staging(), 0, all, *t, 0, all, false, table.gpuAddress(), table.contents(), &why, options)) {
+                t->markStale();
+                return refuseWork(why);
+            }
+            appendStream(open_->preBlits, added);
+            use(*t->staging()->buffer(), false);
+            use(*t->buffer(), true);
+            keep(t->staging()->buffer());
+            keep(t->buffer());
+            counts_.copies++;
+            counts_.freshenHoisted++;
+            continue;
+        }
+        if (open_ != nullptr) {
+            open_->goesOn = true;
+            counts_.freshenSplit++;
+            counts_.passSplits++;
+        }
         if (!blitInto(*t->staging(), 0, all, *t, 0, all, false, options)) {
             t->markStale();
             return false;
@@ -4673,6 +4722,11 @@ bool CommandBuffer::append(CommandBuffer& other) {
     counts_.clears += other.counts_.clears;
     counts_.gmemPasses += other.counts_.gmemPasses;
     counts_.binnedPasses += other.counts_.binnedPasses;
+    counts_.freshenHoisted += other.counts_.freshenHoisted;
+    counts_.freshenSplit += other.counts_.freshenSplit;
+    counts_.passSplits += other.counts_.passSplits;
+    counts_.gmemDepthDrops += other.counts_.gmemDepthDrops;
+    counts_.nullTexDraws += other.counts_.nullTexDraws;
     counts_.tiles += other.counts_.tiles;
     other.counts_ = Counts{};
     return true;
@@ -4807,6 +4861,11 @@ void CommandBuffer::closePass(bool flushCache) {
                                      ? (open_->plan.tiles() <= 16 ? std::min(gmemMinDraws_, 10u)
                                                                    : open_->plan.tiles() <= 48 ? std::min(gmemMinDraws_, 12u) : gmemMinDraws_)
                                      : gmemMinDraws_;
+    if (open_->preBlits.size() != 0) {
+        ensureCcuSysmem();
+        appendStream(stream_, open_->preBlits);
+        open_->preBlits.clear();
+    }
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
         if (weight >= effMinClose || open_->plan.samples > 1 || open_->promoted) {
@@ -5042,7 +5101,7 @@ std::unique_ptr<CommandBuffer::OpenPass> CommandBuffer::takePass() {
 void CommandBuffer::retirePass() {
     if (open_ == nullptr) return;
     OpenPass& p = *open_;
-    pm4::Stream bodies = std::move(p.bodies), sys = std::move(p.sysStream), head = std::move(p.headGmem);
+    pm4::Stream bodies = std::move(p.bodies), sys = std::move(p.sysStream), head = std::move(p.headGmem), preBlits = std::move(p.preBlits);
     RegShadow regs = std::move(p.regs), bodyRegs = std::move(p.bodyRegs);
     std::vector<uint8_t> key = std::move(p.staticKey);
     OpenPass::DrawGroup groups[OpenPass::kDrawGroups];
@@ -5065,7 +5124,9 @@ void CommandBuffer::retirePass() {
     key.clear();
     p.bodies = std::move(bodies);
     p.sysStream = std::move(sys);
+    preBlits.clear();
     p.headGmem = std::move(head);
+    p.preBlits = std::move(preBlits);
     p.regs = std::move(regs);
     p.bodyRegs = std::move(bodyRegs);
     p.staticKey = std::move(key);

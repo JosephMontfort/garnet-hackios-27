@@ -6,16 +6,17 @@ the repository; so is what this makes of it).
 
 usage: camtuning.py TUNED.bin OUT.isp     (camtuning.py TUNED.bin -   lists what is there only)
 
-The tuning file is a "QTI Chromatix Header" / "Parameter Parser V3.0.1" file, laid out as the sensors'
-module files are (see camsensor.py): a table of symbols { id, name[32], kind, ?, parent, offset, size }
-and the data they point into. Two of its modules are taken, each as Chromatix keeps it -- a tree whose
-first level is the flash (led_idx_data: 0 without one, the only one taken), the next the scene's light
-(aec_data: from a lux index to another, Qualcomm's measure of how dark the scene is: higher is darker),
-the last the light's colour temperature (cct_data: from a CCT to another, in kelvin):
+The tuning file is a "QTI Chromatix Header" file — either "Parameter Parser V3.0.1" (0x38-byte symbols,
+mod_<name>_led_idx_data) or "Parameter Parser V3.5.1" (0x3c-byte symbols, mod_<name>_trigger_data guided by
+control_var_type), laid out as the sensors' module files are (see camsensor.py): a table of symbols and the
+data they point into. Two of its modules are taken, each as Chromatix keeps it -- a tree whose flash axis
+(led_idx_data / control_var_type 100: 0 without one, the only one taken) leads to the scene's light (lux index,
+control_var_type 0: Qualcomm's measure of how dark the scene is, higher is darker), and then the light's colour
+temperature (CCT in kelvin, control_var_type 6):
 
   cc13 (the colour matrix, IPE's): per light and temperature a 3x3 matrix from the sensor's colours,
        white balanced, to linear sRGB, by rows R, G, B (each row sums to 1)
-  lsc34 (lens shading): per light and temperature a gain for each of R, Gr, Gb and B at each point of
+  lsc34 / lsc35 (lens shading): per light and temperature a gain for each of R, Gr, Gb and B at each point of
        a 17 x 13 grid laid over the sensor (corners on its corners, rows from the top)
 
 and, of its white balance (Qualcomm's AWB), the reference lights (refPtV1): ten of them for every camera
@@ -38,22 +39,41 @@ import sys
 
 GRID = 17 * 13
 
+# Chromatix V3.5.1 control_var_type axes
+AXIS_LUX = 0
+AXIS_CCT = 6
+AXIS_LED = 100
 
-def symbols(data):
+
+def symbols(data, v351=False):
     count = struct.unpack_from('<I', data, 0xa4)[0]
     entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
-    table, pool = entries[0][1], entries[1][1]
-    syms, at = {}, table
-    while at + 0x38 <= pool:
-        sid = struct.unpack_from('<I', data, at)[0]
-        name = data[at + 4:at + 0x24].split(b'\0')[0].decode('latin1')
-        _, _, _, ref, size = struct.unpack_from('<5i', data, at + 0x24)
-        syms[sid] = (name, data[pool + ref:pool + ref + size])
-        at += 0x38
-    return syms
+    table, table_sz = entries[0][1], entries[0][2]
+    pool = entries[1][1]
+    syms, ordered, at = {}, [], table
+    if v351:
+        end = table + table_sz
+        while at + 0x3c <= end:
+            sid = struct.unpack_from('<I', data, at)[0]
+            name = data[at + 4:at + 0x2c].split(b'\0')[0].decode('latin1')
+            _, ref, size, _ = struct.unpack_from('<4i', data, at + 0x2c)
+            buf = data[pool + ref:pool + ref + size] if ref >= 0 and size > 0 else b''
+            syms[sid] = (name, buf)
+            ordered.append((sid, name, buf))
+            at += 0x3c
+    else:
+        while at + 0x38 <= pool:
+            sid = struct.unpack_from('<I', data, at)[0]
+            name = data[at + 4:at + 0x24].split(b'\0')[0].decode('latin1')
+            _, _, _, ref, size = struct.unpack_from('<5i', data, at + 0x24)
+            buf = data[pool + ref:pool + ref + size]
+            syms[sid] = (name, buf)
+            ordered.append((sid, name, buf))
+            at += 0x38
+    return syms, ordered
 
 
-def module(syms, name, floats):
+def module_v301(syms, name, floats):
     """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
     led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
     _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
@@ -68,6 +88,48 @@ def module(syms, name, floats):
             ranges.append((v[0], v[1], v[2:]))
         out.append((lux_from, lux_to, ranges))
     return out
+
+
+def module_v351(syms, ordered, names, floats):
+    """[(lux from, lux to, [(cct from, cct to, values)])] from a V3.5.1 trigger tree, without the flash"""
+    idx = None
+    for mod in names:
+        target = 'mod_%s_trigger_data' % mod
+        idx = next((i for i, (_, n, _) in enumerate(ordered) if n == target), None)
+        if idx is not None:
+            break
+    if idx is None:
+        sys.exit('camtuning.py: none of %s found in V3.5.1 tuning file' % ', '.join(names))
+    cvt = None
+    for j in range(idx - 1, max(-1, idx - 12), -1):
+        if ordered[j][1] == 'control_var_type' and len(ordered[j][2]) >= 4:
+            buf = ordered[j][2]
+            cvt = struct.unpack('<%dI' % (len(buf) // 4), buf)
+            break
+    if cvt is None:
+        sys.exit('camtuning.py: control_var_type missing before %s' % ordered[idx][1])
+
+    def walk(buf, depth):
+        axis = cvt[depth]
+        nodes = list(struct.iter_unpack('<2f4I', buf))
+        if axis == AXIS_LED:
+            node = next((n for n in nodes if n[0] == 0.0 and n[1] == 0.0), nodes[0])
+            return walk(syms[node[3]][1], depth + 1)
+        if axis == AXIS_LUX:
+            out = []
+            for start, end, _, tsid, _, _ in nodes:
+                out.append((start, end, walk(syms[tsid][1], depth + 1)))
+            return out
+        if axis == AXIS_CCT:
+            ranges = []
+            for start, end, _, _, _, rsid in nodes:
+                reg = syms[rsid][1]
+                vals = struct.unpack_from('<%df' % floats, reg, 0)
+                ranges.append((start, end, vals))
+            return ranges
+        return walk(syms[nodes[0][3]][1], depth + 1)
+
+    return walk(ordered[idx][2], 0)
 
 
 # the colour temperature each of the ten reference lights picks the tables by (see above)
@@ -90,11 +152,17 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    v301 = b'Parameter Parser V3.0.1' in data[:0x60]
+    v351 = b'Parameter Parser V3.5.1' in data[:0x60]
+    if not data.startswith(b'QTI Chromatix Header') or not (v301 or v351):
         sys.exit('camtuning.py: not a tuning file of the kind known here')
-    syms = symbols(data)
-    ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
+    syms, ordered = symbols(data, v351=v351)
+    if v351:
+        ccm = module_v351(syms, ordered, ('cc13',), 9)
+        lsc = module_v351(syms, ordered, ('lsc35', 'lsc34'), 4 * GRID)
+    else:
+        ccm = module_v301(syms, 'cc13', 9)
+        lsc = module_v301(syms, 'lsc34', 4 * GRID)
     refs = references(syms)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):

@@ -1116,14 +1116,35 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 #define HV_FIFO_HIGH_WATER      448u            /* keep FIFO <= 448 bytes to stay low-latency */
 #define HV_FIFO_PEAK_MV         3600u           /* brief peak cap <= 3600 mV (first 34 ms, DT qcom,wf-vmax-mv = 0xe10) */
 #define HV_FIFO_SUSTAIN_MV      1400u           /* sustained cap <= 1400 mV (Garnet DT qcom,vmax-mv = 0x578) */
+#define HV_FIFO_RING_SUSTAIN_MV 3600u           /* ringtone-only sustained cap = 3600 mV (DT qcom,wf-vmax-mv = 0xe10) */
+#define HV_FIFO_RING_FLOOR_MV   3000u           /* ringtone-only active floor (69-100% full-scale LRA power during rings) */
+#define HAPTIC_RING_MAX_MS      2500u           /* allow full 2.5 s ringtone bursts without premature 1 s CUT */
 #define HV_FIFO_BRIEF_FLOOR_MV  2400u           /* brief UI/keyboard click floor: Xiaomi .bin clicks drive 88-100% FS */
 #define HV_FIFO_BRIEF_SAMPLES   272u            /* 34 ms at 8 kHz */
+#define HV_FIFO_CLICK_GAP_SAMPLES 96u           /* 12 ms at 8 kHz: quiet gap separating discrete clicks */
+#define HV_FIFO_CLICK_GAP_US    12000ull        /* 12 ms empty-FIFO pause also re-arms a fresh brief click */
 #define HV_FIFO_BRIEF_MIN_READY 32u             /* 4 ms at 8 kHz: start finished short click promptly once writes pause */
 #define HV_FIFO_EMPTY_UNIT      40u             /* hw_type==2 threshold unit in qcom-hv-haptics.ko */
 #define HV_DRV_SIG_GARNET       0x45            /* drv_sig=1 (sine), brake_sig=1 (sine), brake_mode=1 (OL) */
 #define HV_DRV_SIG_MASK         0xcf
 #define HV_MAX_MV               3600u           /* Garnet DT effect max: qcom,wf-vmax-mv = 0xe10 */
 #define HV_MIN_MV               500u
+
+static volatile bool hv_ringing;
+
+void
+hakios_haptic_set_ringing(bool ringing)
+{
+	if (hv_ringing != ringing) {
+		hv_ringing = ringing;
+		say("haptic: ringtone boost %s (sustain_cap=%umV floor=%umV max=%ums)\n",
+		    ringing ? "ON" : "OFF",
+		    ringing ? HV_FIFO_RING_SUSTAIN_MV : HV_FIFO_SUSTAIN_MV,
+		    ringing ? HV_FIFO_RING_FLOOR_MV : HV_MIN_MV,
+		    ringing ? HAPTIC_RING_MAX_MS : HAPTIC_MAX_MS);
+	}
+}
+
 #define HV_SPMI_RETRIES         12u             /* retry STATUS_DROPPED under arbiter contention */
 #define HV_MAX_CONSEC_ERRS      8u              /* disable only on sustained failures, not 1 transient drop */
 #define HV_STATUS_ERR_LIMIT     3u              /* tolerate transient fifo_status drops during active stream */
@@ -1963,7 +1984,8 @@ hv_fifo_start(uint32_t mv, const int8_t *data, uint32_t count, uint32_t empty_th
 static uint32_t
 hv_fifo_cap_mv(uint32_t played_samples)
 {
-	uint32_t cap = (played_samples < HV_FIFO_BRIEF_SAMPLES) ? HV_FIFO_PEAK_MV : HV_FIFO_SUSTAIN_MV;
+	uint32_t sustain = hv_ringing ? HV_FIFO_RING_SUSTAIN_MV : HV_FIFO_SUSTAIN_MV;
+	uint32_t cap = (played_samples < HV_FIFO_BRIEF_SAMPLES) ? HV_FIFO_PEAK_MV : sustain;
 
 	if (hv_vmax_override != 0 && hv_vmax_override < cap) {
 		cap = hv_vmax_override;
@@ -2018,8 +2040,20 @@ hv_fifo_mv_for_chunk_mode(const int16_t *pcm, uint32_t count, uint32_t played_sa
 		return mv < HV_MIN_MV ? HV_MIN_MV : (mv > cap ? cap : mv);
 	}
 	if (metric > 32767u) metric = 32767u;
+	if (hv_ringing && peak > HV_SILENT_BELOW) {
+		uint32_t low = HV_FIFO_RING_FLOOR_MV;
+		uint32_t p = metric > LOUD_ENOUGH ? LOUD_ENOUGH : metric;
+		uint32_t curve = hv_isqrt((p * 10000u) / LOUD_ENOUGH); /* 0..100 */
+
+		if (low > cap) {
+			low = cap;
+		}
+		uint32_t mv = low + ((cap - low) * curve) / 100u;
+
+		return mv < HV_MIN_MV ? HV_MIN_MV : (mv > cap ? cap : mv);
+	}
 	/*
-	 * Continuous/ringtone FIFO curve (unchanged from r17 where ringtone sync works well),
+	 * Continuous FIFO curve (unchanged when not ringing),
 	 * preserving exact 3600 mV brief / 1400 mV sustained caps.
 	 */
 	uint32_t curve = hv_isqrt((metric * 10000u) / 32767u); /* 0..100 */
@@ -2061,13 +2095,122 @@ hv_pcm_peak_u16(const int16_t *pcm, uint32_t count)
 	return peak;
 }
 
+static uint32_t
+hv_pcm_active_count(const int16_t *pcm, uint32_t count)
+{
+	uint32_t active = 0;
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t a = pcm[i] < 0 ? (uint32_t)-(int32_t)pcm[i] : (uint32_t)pcm[i];
+
+		if (a > HV_SILENT_BELOW) {
+			active++;
+		}
+	}
+	return active;
+}
+
+/*
+ * Once >= 12 ms of silence has already been written to the hardware FIFO, stop forwarding
+ * pure-zero CoreAudio chunks so the FIFO drains naturally and STREAMING returns to IDLE
+ * between discrete keyboard clicks instead of hitting a false 1 s CUT + 1 s REST.
+ */
+static bool
+hv_fifo_skip_silent_write(uint32_t peak, uint32_t quiet_run)
+{
+	return peak <= HV_SILENT_BELOW && quiet_run >= HV_FIFO_CLICK_GAP_SAMPLES;
+}
+
+/*
+ * Safety cut (max 1 s continuous vibration, 1 s cooldown):
+ * - Continuous vibration (rearms == 0): cuts at 1000 ms wall clock or 8000 samples (unchanged).
+ * - Rapid discrete clicks (rearms > 0): never cuts purely on silent CoreAudio gaps; still cuts
+ *   at 1000 ms continuous pulse, 1000 ms cumulative active samples, or 4 s wall-clock failsafe.
+ */
+static bool
+hv_fifo_should_cut(uint64_t elapsed_us, uint32_t ev_samples, uint32_t active_samples,
+    uint32_t pulse_samples, uint32_t rearms)
+{
+	uint32_t max_ms = hv_ringing ? HAPTIC_RING_MAX_MS : HAPTIC_MAX_MS;
+	uint32_t max_samples = max_ms * 8u; /* 8 kHz FIFO rate */
+
+	if (pulse_samples >= max_samples || active_samples >= max_samples) {
+		return true;
+	}
+	if (rearms == 0) {
+		return elapsed_us > (max_ms * 1000ull) || ev_samples >= max_samples;
+	}
+	return elapsed_us > (4ull * max_ms * 1000ull);
+}
+
+/*
+ * Track quiet gaps inside a STREAMING event so rapid-typing clicks chained in one event each
+ * re-arm a fresh brief-click pulse (<=34 ms, <=3600 mV) instead of collapsing to 1400 mV
+ * (~612 mV on typical 6277/32767 key ticks) after the first 34 ms. Continuous tones (no
+ * >=12 ms quiet gap) never re-arm, stay capped at 1400 mV after 34 ms, and cut at 1 s.
+ */
+static void
+hv_fifo_pulse_step(const int16_t *pcm, uint32_t count, bool fifo_empty_gap,
+    uint32_t *quiet_run, uint32_t *pulse_samples, bool *brief, uint32_t *rearms,
+    uint32_t *mv_played_out, bool *mv_brief_out, uint32_t *gap_max_out)
+{
+	bool picked = false;
+	uint32_t mv_played = *pulse_samples;
+	bool mv_brief = *brief;
+
+	if (fifo_empty_gap && *quiet_run < HV_FIFO_CLICK_GAP_SAMPLES) {
+		*quiet_run = HV_FIFO_CLICK_GAP_SAMPLES;
+	}
+	if (gap_max_out != NULL && *quiet_run > *gap_max_out) {
+		*gap_max_out = *quiet_run;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		int32_t s = pcm[i];
+		uint32_t a = s < 0 ? (uint32_t)-s : (uint32_t)s;
+
+		if (a <= HV_SILENT_BELOW) {
+			if (*quiet_run < UINT32_MAX) {
+				(*quiet_run)++;
+			}
+			if (gap_max_out != NULL && *quiet_run > *gap_max_out) {
+				*gap_max_out = *quiet_run;
+			}
+		} else {
+			if (*quiet_run >= HV_FIFO_CLICK_GAP_SAMPLES) {
+				*pulse_samples = 0;
+				*brief = true;
+				(*rearms)++;
+				mv_played = 0;
+				mv_brief = true;
+				picked = true;
+			} else if (!picked) {
+				mv_played = *pulse_samples;
+				mv_brief = *brief;
+				picked = true;
+			}
+			*quiet_run = 0;
+			(*pulse_samples)++;
+		}
+	}
+	if (*pulse_samples >= HV_FIFO_BRIEF_SAMPLES) {
+		*brief = false;
+	}
+	if (mv_played_out != NULL) {
+		*mv_played_out = mv_played;
+	}
+	if (mv_brief_out != NULL) {
+		*mv_brief_out = mv_brief;
+	}
+}
+
 static void
 hv_serve_fifo(void)
 {
 	enum { IDLE, STREAMING, REST } state = IDLE;
 	uint64_t ev_start = 0, rest_until = 0, last_nonzero_us = 0;
-	uint32_t ev_samples = 0, ev_bytes = 0, ev_peak_mv = 0, ev_under = 0, playing_mv = 0;
+	uint32_t ev_samples = 0, ev_bytes = 0, ev_peak_mv = 0, ev_min_mv = 0, ev_under = 0, playing_mv = 0;
 	uint32_t ev_f0 = 0, ev_fmin = 0, ev_fmax = 0, ev_retrig = 0, ev_status_errs = 0;
+	uint32_t ev_quiet_run = 0, ev_pulse_samples = 0, ev_active_samples = 0, ev_rearms = 0, ev_gap_max = 0;
 	bool ev_brief = false;
 	uint8_t ev_int0 = 0;
 	int16_t pcm[HV_FIFO_BURST];
@@ -2134,6 +2277,7 @@ hv_serve_fifo(void)
 			ev_samples = n;
 			ev_bytes = pushed;
 			ev_peak_mv = mv;
+			ev_min_mv = mv;
 			playing_mv = mv;
 			ev_under = 0;
 			ev_f0 = 0;
@@ -2141,7 +2285,14 @@ hv_serve_fifo(void)
 			ev_fmax = 0;
 			ev_retrig = 0;
 			ev_status_errs = 0;
+			ev_quiet_run = 0;
+			ev_pulse_samples = 0;
+			ev_active_samples = hv_pcm_active_count(pcm, n);
+			ev_rearms = 0;
+			ev_gap_max = 0;
 			ev_brief = is_brief;
+			hv_fifo_pulse_step(pcm, n, false, &ev_quiet_run, &ev_pulse_samples, &ev_brief, &ev_rearms, NULL, NULL,
+			    &ev_gap_max);
 			ev_int0 = 0;
 			(void)hv_fifo_get_filled(&ev_f0);
 			(void)hv_rd(hv_cfg_ch, HV_CFG_INT_RT_STS, &ev_int0, 1);
@@ -2154,7 +2305,7 @@ hv_serve_fifo(void)
 		}
 		case STREAMING: {
 			uint32_t filled = 0;
-			bool cut = (now - ev_start) > (HAPTIC_MAX_MS * 1000ull) || ev_samples >= 8000u;
+			bool cut = hv_fifo_should_cut(now - ev_start, ev_samples, ev_active_samples, ev_pulse_samples, ev_rearms);
 
 			if (cut) {
 				uint8_t st72 = 0, mod66 = 0, ar63 = 0, en46 = 0, play4c = 0;
@@ -2177,10 +2328,11 @@ hv_serve_fifo(void)
 				rest_until = now + (HAPTIC_MAX_MS * 1000ull);
 				hv_fifo_stop();
 				state = REST;
-				say("haptic: qcom-hv-haptics: fifo=1 ev=%u CUT bytes=%u samples=%u peak_mv=%u dur=%llums "
+				say("haptic: qcom-hv-haptics: fifo=1 ev=%u CUT bytes=%u samples=%u active=%u peak_mv=%u min_mv=%u rearm=%u gap_max=%u dur=%llums "
 				    "f0=%u fmin=%u fmax=%u filled=%u avail=%u retrig=%u int0=%#x int10=%#x r24=%#x r2a=%#x cl5e=%#x hb41=%#x "
 				    "st72=%#x mod66=%#x ar63=%#x en46=%#x play4c=%#x under=%u over=%u faults=%u retries=%u drops=%u\n",
-				    hv_fifo_events, ev_bytes, ev_samples, ev_peak_mv, (now - ev_start) / 1000u,
+				    hv_fifo_events, ev_bytes, ev_samples, ev_active_samples, ev_peak_mv, ev_min_mv, ev_rearms, ev_gap_max,
+				    (now - ev_start) / 1000u,
 				    ev_f0, ev_fmin, ev_fmax, filled, avail, ev_retrig, ev_int0, int10, r24, r2a,
 				    (uint32_t)cl5e[0] << 8 | cl5e[1], hb41, st72, mod66, ar63, en46, play4c,
 				    ev_under, hv_fifo_overruns, hv_fifo_faults, hv_spmi_retries, hv_spmi_drops);
@@ -2201,9 +2353,6 @@ hv_serve_fifo(void)
 				break;
 			}
 			ev_status_errs = 0;
-			if (ev_samples >= HV_FIFO_BRIEF_SAMPLES) {
-				ev_brief = false;
-			}
 			if (filled < ev_fmin) ev_fmin = filled;
 			if (filled > ev_fmax) ev_fmax = filled;
 			if (filled == 0 && avail > 0) {
@@ -2211,9 +2360,6 @@ hv_serve_fifo(void)
 				if (avail < 128u && (now - heard_us) < 12000ull) {
 					break;
 				}
-				ev_under++;
-				hv_fifo_underruns++;
-				need_retrigger = true;
 			}
 			if (avail > 0 && filled < HV_FIFO_HIGH_WATER) {
 				uint32_t room = HV_FIFO_DEPTH - filled;
@@ -2222,44 +2368,64 @@ hv_serve_fifo(void)
 				if (want > HV_FIFO_BURST) want = HV_FIFO_BURST;
 				uint32_t n = hv_fifo_ring_pop(pcm, want);
 				uint32_t peak = hv_pcm_peak_u16(pcm, n);
+				uint32_t active_n = hv_pcm_active_count(pcm, n);
+				bool was_quiet_gap = ev_quiet_run >= HV_FIFO_CLICK_GAP_SAMPLES;
+				bool empty_gap = (filled == 0 && (now - last_nonzero_us) >= HV_FIFO_CLICK_GAP_US);
+				uint32_t mv_played = 0;
+				bool mv_brief = false;
 
+				hv_fifo_pulse_step(pcm, n, empty_gap, &ev_quiet_run, &ev_pulse_samples, &ev_brief, &ev_rearms,
+				    &mv_played, &mv_brief, &ev_gap_max);
+				ev_active_samples += active_n;
 				if (peak > HV_SILENT_BELOW) {
 					last_nonzero_us = now;
+					if (filled == 0) {
+						need_retrigger = true;
+						if (!was_quiet_gap) {
+							ev_under++;
+							hv_fifo_underruns++;
+						}
+					}
 				}
-				uint32_t n4 = (n + 3u) & ~3u;
+				if (!hv_fifo_skip_silent_write(peak, ev_quiet_run)) {
+					uint32_t n4 = (n + 3u) & ~3u;
 
-				if (n4 > HV_FIFO_BURST) n4 = HV_FIFO_BURST;
-				if (n4 > room) n4 = room & ~3u;
-				if (n4 >= 4u) {
-					for (uint32_t i = n; i < n4; i++) {
-						pcm[i] = 0;
-					}
-					uint32_t mv = hv_fifo_mv_for_chunk_mode(pcm, n, ev_samples, ev_brief);
+					if (n4 > HV_FIFO_BURST) n4 = HV_FIFO_BURST;
+					if (n4 > room) n4 = room & ~3u;
+					if (n4 >= 4u) {
+						for (uint32_t i = n; i < n4; i++) {
+							pcm[i] = 0;
+						}
+						if (peak > HV_SILENT_BELOW) {
+							uint32_t mv = hv_fifo_mv_for_chunk_mode(pcm, n, mv_played, mv_brief);
 
-					if (mv != playing_mv) {
-						(void)hv_wr(hv_cfg_wr, HV_CFG_VMAX, hv_mv_to_reg(mv));
-						playing_mv = mv;
+							if (mv != playing_mv) {
+								(void)hv_wr(hv_cfg_wr, HV_CFG_VMAX, hv_mv_to_reg(mv));
+								playing_mv = mv;
+							}
+							if (mv > ev_peak_mv) ev_peak_mv = mv;
+							if (ev_min_mv == 0 || mv < ev_min_mv) ev_min_mv = mv;
+						}
+						hv_fifo_quantize_s8(pcm, s8, n4, peak > HV_SILENT_BELOW ? peak : 256u);
+						if (!hv_fifo_write_bytes(s8, n4)) {
+							hv_fifo_faults++;
+							(void)hv_record_err("fifo_push");
+							hv_fifo_stop();
+							state = IDLE;
+							break;
+						}
+						if (need_retrigger && peak > HV_SILENT_BELOW) {
+							/* Toggle GO 0->1 while keeping EN_CTL=0x80 so hardware retriggers without flushing FIFO. */
+							(void)hv_wr(hv_cfg_wr, HV_CFG_SPMI_PLAY, HV_PLAY_SRC_FIFO);
+							(void)hv_wr(hv_cfg_wr, HV_CFG_MOD_STATUS, 0x07);
+							(void)hv_wr(hv_cfg_wr, HV_CFG_SPMI_PLAY, HV_PLAY_GO | HV_PLAY_SRC_FIFO);
+							ev_retrig++;
+						}
+						ev_samples += n;
+						ev_bytes += n4;
+						hv_fifo_total_samples += n;
+						hv_fifo_total_bytes += n4;
 					}
-					if (mv > ev_peak_mv) ev_peak_mv = mv;
-					hv_fifo_quantize_s8(pcm, s8, n4, peak > HV_SILENT_BELOW ? peak : 256u);
-					if (!hv_fifo_write_bytes(s8, n4)) {
-						hv_fifo_faults++;
-						(void)hv_record_err("fifo_push");
-						hv_fifo_stop();
-						state = IDLE;
-						break;
-					}
-					if (need_retrigger) {
-						/* Toggle GO 0->1 while keeping EN_CTL=0x80 so hardware retriggers without flushing FIFO. */
-						(void)hv_wr(hv_cfg_wr, HV_CFG_SPMI_PLAY, HV_PLAY_SRC_FIFO);
-						(void)hv_wr(hv_cfg_wr, HV_CFG_MOD_STATUS, 0x07);
-						(void)hv_wr(hv_cfg_wr, HV_CFG_SPMI_PLAY, HV_PLAY_GO | HV_PLAY_SRC_FIFO);
-						ev_retrig++;
-					}
-					ev_samples += n;
-					ev_bytes += n4;
-					hv_fifo_total_samples += n;
-					hv_fifo_total_bytes += n4;
 				}
 			}
 			/* End of event: FIFO drained and silence for >= 30 ms. */
@@ -2271,10 +2437,10 @@ hv_serve_fifo(void)
 
 					(void)hv_rd(hv_cfg_ch, HV_CFG_TLRA_CL_HIGH, cl_ok, 2);
 					(void)hv_rd(hv_cfg_ch, HV_CFG_AUTO_RES, &ar_ok, 1);
-					say("haptic: qcom-hv-haptics: fifo=1 ev=%u bytes=%u samples=%u peak_mv=%u brief=%u "
+					say("haptic: qcom-hv-haptics: fifo=1 ev=%u bytes=%u samples=%u active=%u peak_mv=%u min_mv=%u brief=%u rearm=%u gap_max=%u "
 					    "sustain_cap=%u dur=%llums f0=%u fmin=%u fmax=%u int0=%#x cl5e=%#x ar63=%#x "
 					    "under=%u over=%u faults=%u rate=8kHz src=fifo retries=%u drops=%u\n",
-					    hv_fifo_events, ev_bytes, ev_samples, ev_peak_mv, ev_brief ? 1u : 0u, HV_FIFO_SUSTAIN_MV,
+					    hv_fifo_events, ev_bytes, ev_samples, ev_active_samples, ev_peak_mv, ev_min_mv, ev_brief ? 1u : 0u, ev_rearms, ev_gap_max, hv_ringing ? HV_FIFO_RING_SUSTAIN_MV : HV_FIFO_SUSTAIN_MV,
 					    (now - ev_start) / 1000u, ev_f0, ev_fmin, ev_fmax, ev_int0,
 					    (uint32_t)cl_ok[0] << 8 | cl_ok[1], ar_ok,
 					    ev_under, hv_fifo_overruns, hv_fifo_faults,

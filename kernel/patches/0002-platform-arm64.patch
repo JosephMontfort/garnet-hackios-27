@@ -2919,3 +2919,56 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  	patch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);
  	enable_preemption();
  }
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+index c615764..c25a5a0 100644
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -42,6 +42,30 @@
+ #endif
+ 
+ #include <libkern/coreanalytics/coreanalytics.h>
++#include <pexpert/pexpert.h>
++#include <kern/misc_protos.h>
++
++/*
++ * hakios: the PSTATE bits a new user thread starts with. XNU gives it SSBS (speculative store bypass allowed) only
++ * where HAS_ARM_FEAT_SSBS2 is set for the SoC, and this kernel is built as BCM2837, so on the phones' Cortex cores
++ * every app thread ran with the bypass off: loads waited for every older store's address. Linux and Android run apps
++ * with it allowed. A core without SSBS ignores the bit. Boot-arg ssbs=0 keeps XNU's default.
++ */
++static uint32_t
++hakios_user_cpsr(void)
++{
++	static int allow = -1;
++
++	if (allow < 0) {
++		uint32_t arg = 1;
++
++		PE_parse_boot_argn("ssbs", &arg, sizeof(arg));
++		allow = arg != 0;
++		printf("hakios: user threads %s SSBS (cpu: ID_AA64PFR1_EL1.SSBS=%llu)\n", allow ? "get" : "do not get",
++		    (unsigned long long)((__builtin_arm_rsr64("ID_AA64PFR1_EL1") >> 4) & 0xf));
++	}
++	return PSR64_USER64_DEFAULT | (allow ? PSR64_SSBS_64 : 0);
++}
+ 
+ 
+ struct arm_vfpv2_state {
+@@ -2087,7 +2111,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = hakios_user_cpsr();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2760,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, hakios_user_cpsr());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);

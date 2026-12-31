@@ -453,8 +453,18 @@ gpr_is_tdm(void)
 	return (hakios_board()->speaker.sound_lpaif == 3u) || ((gpr_clock_id() & 0xff0u) == 0x200u);
 }
 
-/* Garnet TDM-LPAIF_VA-RX-PRIMARY runs at 96 kHz, 4x32-bit slots (12.288 MHz bit clock) per live dmesg
- * (clk_id: 520, clk freq 12288000), aw882xx_acf.bin (0x06=0x34e9/0x38e9, I2SSR=9), and Mise_acdb_cal.acdb. */
+/* Garnet TDM-LPAIF_VA-RX-PRIMARY:
+ *   AW88261 (backend_conf.xml):    96 kHz, 4x32-bit slots (12.288 MHz BCLK, dma_align=2).
+ *   FS1945  (backend_conf_fs.xml): 96 kHz, 4x16-bit slots (6.144 MHz BCLK, g_fsm_config.bclk=0x5dc000).
+ */
+static bool gpr_fs19xx;
+
+static uint32_t
+gpr_slot_bits(void)
+{
+	return (gpr_is_tdm() && gpr_fs19xx) ? 16u : SLOT_BITS;
+}
+
 static uint32_t
 gpr_rate(void)
 {
@@ -464,7 +474,7 @@ gpr_rate(void)
 static uint32_t
 gpr_clk_hz(void)
 {
-	return gpr_is_tdm() ? (96000u * SLOT_BITS * 4u) : (RATE * SLOT_BITS * SLOTS);
+	return gpr_is_tdm() ? (96000u * gpr_slot_bits() * 4u) : (RATE * SLOT_BITS * SLOTS);
 }
 
 static bool
@@ -598,7 +608,7 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define PERIOD_FRAMES           960             /* 20 ms */
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
-#define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
+#define MIC_BYTES               (32 * 4096)             /* the microphones' / voice OOB VCALs (128 KiB), behind the periods */
 #define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
 
 static struct {
@@ -842,6 +852,9 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
+	if (apps_smmu.phys == 0) {
+		apps_smmu.phys = hakios_board()->smmu.apps;
+	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	ok = shared_get(1);
 	lck_mtx_unlock(&hakios_smmu_lock);
@@ -892,6 +905,7 @@ hakios_audio_dsp_memory_put(void)
 #define PCM_CHANNEL_FR                          2
 
 static volatile bool stopping;          /* the run is ending: whatever plays stops */
+static volatile bool voice_held;        /* voice call owns TDM_SINK / speaker amps */
 static bool mapped, copp_open, stream_open;
 static uint32_t map_handle, copp;
 static volatile uint32_t returned;      /* the periods the DSP has said it is done with (a bit each) */
@@ -1057,20 +1071,32 @@ gpr_stream_on(void)
 	 * On r177, intf=2 failed set_cfg (w1=1) and intf=0+lane=1 passed set_cfg but failed GRAPH_START (w1=1).
 	 * Try each candidate end-to-end so we keep whichever passes set_cfg + prepare + start, and log per-SG start on fail. */
 	if (is_tdm) {
-		static const struct {
+		struct tdm_try {
 			uint32_t intf;
 			uint16_t sync_mode;
+			uint16_t slot_bits;
 			uint16_t cnv_bits;
+			uint32_t dma_align;
 			bool with_lane;
-		} tries[] = {
-			{ 0u, 1u, PORT_BITS, false },
-			{ 0u, 0u, PORT_BITS, false },
-			{ 0u, 1u, PORT_BITS, true  },
-			{ 0u, 0u, 16u,       false },
 		};
-		bool started = false;
+		static const struct tdm_try aw_tries[] = {
+			{ 0u, 1u, SLOT_BITS, PORT_BITS, 2u, false },
+			{ 0u, 0u, SLOT_BITS, PORT_BITS, 2u, false },
+			{ 0u, 1u, SLOT_BITS, PORT_BITS, 2u, true  },
+			{ 0u, 0u, SLOT_BITS, 16u,       2u, false },
+		};
+		static const struct tdm_try fs_tries[] = {
+			{ 0u, 1u, 16u, 16u, 2u, false },
+			{ 0u, 0u, 16u, 16u, 2u, false },
+			{ 0u, 1u, 16u, 16u, 2u, true  },
+		};
+		const struct tdm_try *tries = gpr_fs19xx ? fs_tries : aw_tries;
+		const unsigned ntries = gpr_fs19xx ? (unsigned)(sizeof(fs_tries) / sizeof(fs_tries[0])) :
+		                                     (unsigned)(sizeof(aw_tries) / sizeof(aw_tries[0]));
+		bool started = false, wr_cfg_done = false;
+		uint16_t active_slot_bits = gpr_fs19xx ? 16u : PORT_BITS;
 
-		for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]) && !started; t++) {
+		for (unsigned t = 0; t < ntries && !started; t++) {
 			uint32_t send_len = tries[t].with_lane ? (uint32_t)sizeof(tdm_cfg) :
 			    (uint32_t)(sizeof(tdm_cfg) - sizeof(tdm_cfg.p_lane) - sizeof(tdm_cfg.lane));
 
@@ -1082,21 +1108,21 @@ gpr_stream_on(void)
 			tdm_cfg.tdm.sync_src = 1;        /* INTERNAL */
 			tdm_cfg.tdm.ctrl_data_oe = 1;    /* enable data output */
 			tdm_cfg.tdm.slot_mask = 3u;      /* slots 0..1 */
-			tdm_cfg.tdm.nslots = 4u;         /* 4x32x96k = 12.288 MHz */
-			tdm_cfg.tdm.slot_width = SLOT_BITS;
+			tdm_cfg.tdm.nslots = 4u;         /* 4x32x96k=12.288M (AW) or 4x16x96k=6.144M (FS19xx) */
+			tdm_cfg.tdm.slot_width = tries[t].slot_bits;
 			tdm_cfg.tdm.sync_mode = tries[t].sync_mode; /* 1 = LONG_SYNC (shennong), 0 = SHORT_SYNC */
 			tdm_cfg.tdm.sync_invert = 0;     /* normal polarity */
 			tdm_cfg.tdm.sync_data_delay = 1; /* 1-bit delay */
 			tdm_cfg.tdm.reserved = 0;
 			tdm_cfg.p_mf = (struct ar_param_data){ SOUND_AR_I2S_IID, AR_APM_PARAM_HW_EP_MF_CFG, 12, 0 };
 			tdm_cfg.sample_rate = rate;
-			tdm_cfg.bit_width = PORT_BITS;
+			tdm_cfg.bit_width = tries[t].slot_bits;
 			tdm_cfg.num_channels = 2;
 			tdm_cfg.data_format = 1;
 			tdm_cfg.p_fs = (struct ar_param_data){ SOUND_AR_I2S_IID, AR_APM_PARAM_HW_EP_FS_FACTOR, 4, 0 };
 			tdm_cfg.frame_size_factor = 1;
 			tdm_cfg.p_align = (struct ar_param_data){ SOUND_AR_I2S_IID, AR_APM_PARAM_HW_EP_DMA_ALIGN, 4, 0 };
-			tdm_cfg.dma_align = 2u;          /* MSB aligned (32-bit TDM) */
+			tdm_cfg.dma_align = tries[t].dma_align; /* PARAM_ID_TDM_LANE_CFG (0x0800106A): lane_mask=2 (physical lane 1) */
 			if (tries[t].with_lane) {
 				tdm_cfg.p_lane = (struct ar_param_data){ SOUND_AR_I2S_IID, AR_APM_PARAM_HW_EP_CLK_ATTR, 16, 0 };
 				tdm_cfg.lane[2] = 4u;
@@ -1104,9 +1130,9 @@ gpr_stream_on(void)
 			bzero(&ans, sizeof(ans));
 			if (!hakios_adsp_gpr(SOUND_GPR_PORT, AR_GPR_APM_IID, 0, AR_APM_CMD_SET_CFG, &tdm_cfg, send_len,
 			    1000, &ans) || !ar_gpr_ok(&ans, 0)) {
-				say("sound: AudioReach TDM_SINK set_cfg failed (lpaif=%u intf=%u sync=%u lane=%u opcode %#x len %u w0 %#x w1 %#x)\n",
-				    lpaif, tries[t].intf, tries[t].sync_mode, tries[t].with_lane ? 1u : 0u,
-				    ans.opcode, ans.length, ans.words[0], ans.words[1]);
+				say("sound: AudioReach TDM_SINK set_cfg failed (lpaif=%u intf=%u sync=%u 4x%ub align=%u lane=%u opcode %#x len %u w0 %#x w1 %#x)\n",
+				    lpaif, tries[t].intf, tries[t].sync_mode, tries[t].slot_bits, tries[t].dma_align,
+				    tries[t].with_lane ? 1u : 0u, ans.opcode, ans.length, ans.words[0], ans.words[1]);
 				continue;
 			}
 			bzero(&play_cfg, sizeof(play_cfg));
@@ -1120,25 +1146,28 @@ gpr_stream_on(void)
 				    tries[t].cnv_bits, ans.opcode, ans.length, ans.words[0], ans.words[1]);
 				continue;
 			}
-			if (t == 0) {
+			if (!wr_cfg_done) {
 				bzero(&ans, sizeof(ans));
 				if (!ar_apm_config_wr_shmem_ex(SOUND_GPR_PORT, SOUND_AR_WR_IID, rate, 16, 2, &ans)) {
 					say("sound: AudioReach WR_SHMEM set_cfg failed (opcode %#x len %u w0 %#x w1 %#x)\n",
 					    ans.opcode, ans.length, ans.words[0], ans.words[1]);
 					return false;
 				}
+				wr_cfg_done = true;
 			}
 			bzero(&ans, sizeof(ans));
 			if (!ar_apm_graph_mgmt_list_ex(SOUND_GPR_PORT, AR_APM_CMD_GRAPH_PREPARE, sgs, 2, &ans)) {
-				say("sound: AudioReach graph prepare failed (intf=%u sync=%u cnv=%ub lane=%u opcode %#x len %u w0 %#x w1 %#x)\n",
-				    tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].with_lane ? 1u : 0u,
-				    ans.opcode, ans.length, ans.words[0], ans.words[1]);
+				say("sound: AudioReach graph prepare failed (intf=%u sync=%u cnv=%ub 4x%ub align=%u lane=%u opcode %#x len %u w0 %#x w1 %#x)\n",
+				    tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].slot_bits, tries[t].dma_align,
+				    tries[t].with_lane ? 1u : 0u, ans.opcode, ans.length, ans.words[0], ans.words[1]);
 				continue;
 			}
 			bzero(&ans, sizeof(ans));
 			if (ar_apm_graph_mgmt_list_ex(SOUND_GPR_PORT, AR_APM_CMD_GRAPH_START, sgs, 2, &ans)) {
-				say("sound: AudioReach TDM_SINK set_cfg ok (lpaif=%u intf=%u sync=%u cnv=%ub lane=%u %uHz 4x32b mask=3 align=2)\n",
-				    lpaif, tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].with_lane ? 1u : 0u, rate);
+				say("sound: AudioReach TDM_SINK set_cfg ok (lpaif=%u intf=%u sync=%u cnv=%ub lane=%u %uHz 4x%ub mask=3 align=%u)\n",
+				    lpaif, tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].with_lane ? 1u : 0u,
+				    rate, tries[t].slot_bits, tries[t].dma_align);
+				active_slot_bits = tries[t].slot_bits;
 				started = true;
 			} else {
 				struct hakios_apr_answer a_dev, a_play;
@@ -1148,11 +1177,12 @@ gpr_stream_on(void)
 				bzero(&a_play, sizeof(a_play));
 				d_ok = ar_apm_graph_mgmt_ex(SOUND_GPR_PORT, AR_APM_CMD_GRAPH_START, SOUND_AR_SG_DEV, &a_dev);
 				p_ok = d_ok ? ar_apm_graph_mgmt_ex(SOUND_GPR_PORT, AR_APM_CMD_GRAPH_START, SOUND_AR_SG_PLAY, &a_play) : false;
-				say("sound: AudioReach graph start failed (intf=%u sync=%u cnv=%ub lane=%u opcode %#x w0 %#x w1 %#x; dev=%d:%#x play=%d:%#x)\n",
-				    tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].with_lane ? 1u : 0u,
-				    ans.opcode, ans.words[0], ans.words[1],
+				say("sound: AudioReach graph start failed (intf=%u sync=%u cnv=%ub 4x%ub align=%u lane=%u opcode %#x w0 %#x w1 %#x; dev=%d:%#x play=%d:%#x)\n",
+				    tries[t].intf, tries[t].sync_mode, tries[t].cnv_bits, tries[t].slot_bits, tries[t].dma_align,
+				    tries[t].with_lane ? 1u : 0u, ans.opcode, ans.words[0], ans.words[1],
 				    d_ok ? 1 : 0, a_dev.words[1], p_ok ? 1 : 0, a_play.words[1]);
 				if (d_ok && p_ok) {
+					active_slot_bits = tries[t].slot_bits;
 					started = true;
 				} else if (d_ok) {
 					(void)ar_apm_graph_mgmt(SOUND_GPR_PORT, AR_APM_CMD_GRAPH_STOP, SOUND_AR_SG_DEV);
@@ -1163,7 +1193,7 @@ gpr_stream_on(void)
 			return false;
 		}
 		stream_open = true;
-		say("sound: AudioReach playback graph STARTED (%u Hz, 16b->%ub TDM)\n", rate, PORT_BITS);
+		say("sound: AudioReach playback graph STARTED (%u Hz, 16b->%ub TDM)\n", rate, active_slot_bits);
 		return true;
 	}
 
@@ -1673,6 +1703,11 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		uint32_t back = returned, due;
 		static bool was_on;
 
+		if (voice_held) {
+			sleep_ms(20);
+			continue;
+		}
+
 		if (guard_on && !was_on) {
 			guard_say("", true);    /* (what it did to the silence meanwhile is of no interest) */
 			guard_periods = 0;
@@ -1784,6 +1819,12 @@ watch(void)
 		uint32_t extra_now, generation_now;
 		bool muted_now;
 
+		if (voice_held) {
+			on = false;
+			sleep_ms(20);
+			continue;
+		}
+
 		if (sounded > now) {
 			sounded = now;
 		}
@@ -1881,6 +1922,112 @@ watch(void)
 /* ---- the whole ---------------------------------------------------------------------------------------- */
 
 static bool running, taken_down;
+static bool voice_torn_down;
+
+void
+hakios_sound_voice_hold(bool hold)
+{
+	if (!running || taken_down || !hakios_adsp_is_gpr()) {
+		return;
+	}
+	if (hold) {
+		if (voice_held) {
+			return;
+		}
+		voice_held = true;
+		lck_mtx_lock(&sound_lock);
+		if (!taken_down && !voice_torn_down) {
+			hakios_speaker_stop();
+			stream_off();
+			pins_off();
+			afe_off();
+			voice_torn_down = true;
+			say("sound: paused for voice call (TDM_SINK/amps yielded)\n");
+		}
+		lck_mtx_unlock(&sound_lock);
+	} else {
+		if (!voice_held) {
+			return;
+		}
+		lck_mtx_lock(&sound_lock);
+		if (!taken_down && voice_torn_down) {
+			(void)hakios_speaker_voice_route(false, false);
+			if (afe_on()) {
+				pins_on();
+				if (level >= 2) {
+					(void)stream_on();
+				}
+			}
+			voice_torn_down = false;
+			say("sound: resumed after voice call\n");
+		}
+		voice_held = false;
+		lck_mtx_unlock(&sound_lock);
+	}
+}
+
+void
+hakios_sound_voice_pins(bool on)
+{
+	if (tlmm.phys == 0) {
+		tlmm.phys = hakios_board()->pins.tlmm;
+	}
+	if (lpi.phys == 0) {
+		lpi.phys = hakios_board()->lpass.lpi;
+	}
+	if (tlmm.phys == 0 && lpi.phys == 0) {
+		return;
+	}
+	lck_mtx_lock(&sound_lock);
+	if (on) {
+		if (!pins_taken) {
+			pins_on();
+		}
+	} else {
+		pins_off();
+	}
+	lck_mtx_unlock(&sound_lock);
+}
+
+void
+hakios_sound_voice_telemetry(const char *tag)
+{
+	struct block *pb = pin_block();
+	uint32_t cfg[TDM_PINS] = { 0 }, io[TDM_PINS] = { 0 };
+	uint32_t bclk_chg = 0, bclk_hi = 0, fs_chg = 0, fs_hi = 0;
+
+	if (pb == NULL || pb->base == 0) {
+		return;
+	}
+	lck_mtx_lock(&sound_lock);
+	for (unsigned i = 0; i < TDM_PINS; i++) {
+		unsigned pin = hakios_board()->speaker.sound_pin[i];
+		cfg[i] = rd(pb->base + GPIO_CFG(pin));
+		io[i] = rd(pb->base + GPIO_IO(pin));
+	}
+	/* Sample BCLK (pin[0]) and FSYNC (pin[1]) briefly to verify ADSP TDM_SINK is clocking the bus. */
+	{
+		unsigned bp = hakios_board()->speaker.sound_pin[0];
+		unsigned fp = hakios_board()->speaker.sound_pin[1];
+		uint32_t last_b = rd(pb->base + GPIO_IO(bp)) & 1u;
+		uint32_t last_f = rd(pb->base + GPIO_IO(fp)) & 1u;
+		for (unsigned n = 0; n < 4000; n++) {
+			uint32_t b = rd(pb->base + GPIO_IO(bp)) & 1u;
+			uint32_t f = rd(pb->base + GPIO_IO(fp)) & 1u;
+			bclk_chg += (b != last_b);
+			bclk_hi += b;
+			fs_chg += (f != last_f);
+			fs_hi += f;
+			last_b = b;
+			last_f = f;
+		}
+	}
+	lck_mtx_unlock(&sound_lock);
+	say("sound: telem[%s] pins_taken=%d cfg=%#x/%#x/%#x/%#x io=%#x/%#x/%#x/%#x bclk(chg=%u hi=%u) fs(chg=%u hi=%u)\n",
+	    tag ? tag : "?", pins_taken ? 1 : 0,
+	    cfg[0], cfg[1], cfg[2], cfg[3], io[0], io[1], io[2], io[3],
+	    bclk_chg, bclk_hi, fs_chg, fs_hi);
+}
 
 static void
 take_down(void)
@@ -1959,6 +2106,12 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_adsp_apr_events(events);
 		hakios_adsp_gpr_events(gpr_events);
 	}
+	if (hakios_adsp_is_gpr() && gpr_is_tdm()) {
+		gpr_fs19xx = hakios_speaker_is_fs19xx();
+		if (gpr_fs19xx) {
+			say("sound: detected FourSemi FS19xx/FS1945 -> using 96 kHz 4x16b TDM (6.144 MHz BCLK)\n");
+		}
+	}
 	if (!afe_on()) {
 		goto out;
 	}
@@ -1986,11 +2139,23 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (level == 4) {
 		thread_t feeder;
+		const uint8_t *fsm = NULL;
+		uint64_t fsm_size = 0;
 
 		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
-		if (!hakios_speaker_prepare(acf, acf_size)) {
+		hakios_speaker_set_format(hakios_adsp_is_gpr() ? gpr_rate() : RATE,
+		    hakios_adsp_is_gpr() ? gpr_clk_hz() : (RATE * SLOT_BITS * SLOTS));
+		fsm = hakios_adsp_fw_file("fs19xx.fsm", &fsm_size);
+		hakios_speaker_set_fsm(fsm, fsm_size);
+		ok = hakios_speaker_prepare(acf, acf_size);
+		hakios_speaker_set_fsm(NULL, 0);
+		if (fsm != NULL) {
+			hakios_adsp_fw_free(fsm, fsm_size);
+		}
+		if (!ok) {
 			goto out;
 		}
+		ok = false;
 		hakios_adsp_fw_free(acf, acf_size);
 		acf = NULL;
 		if (stopping) {
@@ -2020,9 +2185,22 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 	}
 	if (level >= 3) {
+		const uint8_t *fsm = NULL;
+		uint64_t fsm_size = 0;
+		bool prepared;
+
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
 		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
-		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
+		hakios_speaker_set_format(hakios_adsp_is_gpr() ? gpr_rate() : RATE,
+		    hakios_adsp_is_gpr() ? gpr_clk_hz() : (RATE * SLOT_BITS * SLOTS));
+		fsm = hakios_adsp_fw_file("fs19xx.fsm", &fsm_size);
+		hakios_speaker_set_fsm(fsm, fsm_size);
+		prepared = hakios_speaker_prepare(acf, acf_size);
+		hakios_speaker_set_fsm(NULL, 0);
+		if (fsm != NULL) {
+			hakios_adsp_fw_free(fsm, fsm_size);
+		}
+		if (!prepared || !hakios_speaker_start()) {
 			goto out;
 		}
 	}

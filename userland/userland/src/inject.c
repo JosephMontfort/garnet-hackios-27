@@ -1585,6 +1585,7 @@ static uint32_t buttons_held;           /* one bit for each button (HAKIOS_BUTTO
 static void
 send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
+	static uint32_t lock_logged;
 	uint32_t usage = t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
 	    t->finger == HAKIOS_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == HAKIOS_BUTTON_VOLUME_DOWN ?
 	    HID_USAGE_VOLUME_DOWN : 0;
@@ -1594,7 +1595,24 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 		return;
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
+		int bl_power = 1;
+		size_t bl_size = sizeof(bl_power);
+		bool screen_off = false;
+
 		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
+		if (t->type == HAKIOS_BUTTON_DOWN) {
+			screen_off = (touch_mode & 0xff) == TOUCH_MODE_OFF ||
+			    (sysctlbyname("hw.backlight.power", &bl_power, &bl_size, NULL, 0) == 0 && bl_power == 0);
+			if (screen_off) {
+				notify_post("com.hakios.button.lock.wake");
+			}
+		}
+		if (lock_logged < 32) {
+			lock_logged++;
+			say("hakios: input: lock button %s (mode %#x%s)\n",
+			    t->type == HAKIOS_BUTTON_DOWN ? "DOWN" : "UP", touch_mode,
+			    screen_off ? ", wake-notify" : "");
+		}
 	}
 	if (t->type == HAKIOS_BUTTON_DOWN) {
 		buttons_held |= 1u << t->finger;
@@ -1605,6 +1623,23 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
 	CFRelease(event);
+}
+
+/*
+ * The side button pressed and let go, to wake the display. The release comes 40 ms after the press: SpringBoard sorts
+ * the two by their time, and with the same time in both the release could come first, after which the side button did
+ * nothing any more (melvincarroz/ios-hyper 4dbb3f7, found by chashaochang/nx789j-hackios).
+ */
+static void
+press_lock_button(IOHIDServiceClientRef buttons, uint64_t time)
+{
+	struct hakios_touch press = { .time = time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+	send_button(buttons, &press);
+	usleep(40000);
+	press.time = mach_absolute_time();
+	press.type = HAKIOS_BUTTON_UP;
+	send_button(buttons, &press);
 }
 
 /*
@@ -2097,11 +2132,7 @@ input_thread(__unused void *arg)
 				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 				 * press it for the finger, and keep the rest of this touch to ourselves.
 				 */
-				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-				send_button(buttons, &press);
-				press.type = HAKIOS_BUTTON_UP;
-				send_button(buttons, &press);
+				press_lock_button(buttons, t.time);
 				waking |= 1u << (t.finger & 31);
 			} else if (waking & (1u << (t.finger & 31))) {
 				if (t.type == HAKIOS_TOUCH_UP) {

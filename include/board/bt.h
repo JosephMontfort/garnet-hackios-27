@@ -7,6 +7,7 @@
 #ifndef _SYS_BOARD_BT_H
 #define _SYS_BOARD_BT_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct board_bt_controller {
@@ -33,5 +34,7 @@ void board_bt_unpublish(void);
  * end, the controller powered down */
 void hakios_bt_wcn6750_init(void);
 void hakios_bt_wcn6750_quiesce(void);
+/* true while the BT controller holds the named RPMh regulator rail (shared with Wi-Fi on Garnet/Redwood) */
+bool hakios_bt_holds_rail(const char *resource);
 
 #endif /* _SYS_BOARD_BT_H */

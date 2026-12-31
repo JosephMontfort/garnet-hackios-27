@@ -62,7 +62,10 @@ tweak_test_init(void)
 	say("hakios: tweaktest: loaded in %s\n", program != NULL ? program : "?");
 	substrate = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW);
 	if (substrate == NULL) {
-		say("hakios: tweaktest: no libsubstrate: %s\n", dlerror());
+		substrate = dlopen("/var/jb/usr/lib/libellekit.dylib", RTLD_NOW);
+	}
+	if (substrate == NULL) {
+		say("hakios: tweaktest: no libsubstrate/libellekit: %s\n", dlerror());
 		return;
 	}
 	hook = (void (*)(Class, SEL, IMP, IMP *))dlsym(substrate, "MSHookMessageEx");

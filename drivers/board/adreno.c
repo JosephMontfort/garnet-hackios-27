@@ -1435,7 +1435,7 @@ to_memory(vm_offset_t start, vm_size_t size)
 	hakios_barrier();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES            2048            /* 4 GB of addresses (covers full 3.5 GB GPU_ADDRESSES_SIZE) */
 
 struct gpu_space {
 	const char *name;
@@ -2542,6 +2542,9 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static uint32_t boot_core_mhz;          /* initial programmed core speed ceiling (MHz) */
+static bool adreno_pll_enabled;         /* true after Lucid EVO gpu_cc_pll0 was enabled on Garnet */
+static LCK_MTX_DECLARE(pll_lock, &measure_lck_grp);
 static volatile uint32_t measured_core_mhz; /* last measured GX clock from debugcc (0: unmeasured) */
 
 /*
@@ -2908,6 +2911,10 @@ step_core_power(void)
 				for (int i = 0; i < 1000 && !locked; i++) {
 					sleep_us(10);
 					locked = (rd(gpucc.base + 0x0000) & (1u << 31)) != 0;
+				}
+				if (locked) {
+					adreno_pll_enabled = true;
+					boot_core_mhz = core_khz / 1000u;
 				}
 				printf("adreno: %u: gpu_cc_pll0 set for %u kHz core: l %#x, alpha %#x; latch %s, %s (mode %#x)\n",
 				    step, core_khz, rd(gpucc.base + 0x0010), rd(gpucc.base + 0x0014),
@@ -4253,6 +4260,74 @@ hakios_adreno_core_mhz_brief(void)
 	return mhz;
 }
 
+static uint64_t gpu_last_submit_at;
+static uint64_t gpu_dvfs_ticks;
+
+uint64_t
+hakios_adreno_last_submit_at(void)
+{
+	return __atomic_load_n(&gpu_last_submit_at, __ATOMIC_RELAXED);
+}
+
+uint64_t
+hakios_adreno_busy_ticks(void)
+{
+	return __atomic_load_n(&gpu_dvfs_ticks, __ATOMIC_RELAXED);
+}
+
+uint32_t
+hakios_adreno_boot_mhz(void)
+{
+	return boot_core_mhz;
+}
+
+/*
+ * Dynamically retune Garnet's Lucid EVO gpu_cc_pll0 (core = PLL0 / 2) for thermal throttling
+ * and screen-off idle (295 MHz min -> boot_core_mhz max). Safe only after step 20 succeeded.
+ */
+bool
+hakios_adreno_set_core_mhz(uint32_t mhz)
+{
+	uint32_t target_mhz, target_khz, l_now, l, a;
+	uint64_t want;
+	bool acked = false, locked = false;
+
+	if (!gpu_kept || !core_is_on || !adreno_pll_enabled || !gen7() || gpucc.base == 0 || boot_core_mhz == 0) {
+		return false;
+	}
+	target_mhz = mhz < 295u ? 295u : (mhz > boot_core_mhz ? boot_core_mhz : mhz);
+	target_khz = target_mhz * 1000u;
+	lck_mtx_lock(&pll_lock);
+	if (core_khz == target_khz) {
+		lck_mtx_unlock(&pll_lock);
+		return true;
+	}
+	want = (uint64_t)target_khz * 2u;
+	l = (uint32_t)(want / 19200u);
+	a = (uint32_t)((want % 19200u) * 65536u / 19200u);
+	l_now = rd(gpucc.base + 0x0010);
+	wr(gpucc.base + 0x0010, (l_now & ~0xffffu) | l);
+	wr(gpucc.base + 0x0014, a);
+	if (rd(gpucc.base + 0x0000) & (1u << 2)) {
+		wr(gpucc.base + 0x0000, rd(gpucc.base + 0x0000) | (1u << 14));
+		for (int i = 0; i < 100 && !acked; i++) {
+			sleep_us(2);
+			acked = (rd(gpucc.base + 0x0000) & (1u << 13)) != 0;
+		}
+		wr(gpucc.base + 0x0000, rd(gpucc.base + 0x0000) & ~(1u << 14));
+	}
+	for (int i = 0; i < 1000 && !locked; i++) {
+		sleep_us(10);
+		locked = (rd(gpucc.base + 0x0000) & (1u << 31)) != 0;
+	}
+	if (locked) {
+		core_khz = target_khz;
+		measured_core_mhz = target_mhz;
+	}
+	lck_mtx_unlock(&pll_lock);
+	return locked;
+}
+
 /*
  * Measure real CPU cluster & L3 hardware clock frequencies on Garnet (SM7435) using GCC's
  * frequency counter fed by apss_cc_debug_mux (qcom,apsscc @ 0x17aa0000, offset 0x18).
@@ -4716,6 +4791,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			__atomic_add_fetch(&gpu_dvfs_ticks, ticks, __ATOMIC_RELAXED);
 			gpu_timed_count++;
 			gpu_task_charge(gpu_timed, ticks);
 		}
@@ -4833,6 +4909,7 @@ hakios_gpu_submit_for(int pid, const uint64_t *addresses, const uint32_t *words,
 	if (room < wanted) {
 		return 0;
 	}
+	__atomic_store_n(&gpu_last_submit_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	gpu_times();
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;

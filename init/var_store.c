@@ -77,7 +77,7 @@ static int on_dsu;
 #define SLOTS           2
 #define DEVICE          store_device
 #define DSU_DEVICE      "/dev/rufs_dsudata"
-#define DSU_SAVE_SECONDS 180                    /* between saves on the DSU (boot-arg var_save_s=N) */
+#define DSU_SAVE_SECONDS 60                     /* between saves on the DSU (boot-arg var_save_s=N) */
 #define STATE_AT        8566865920LL            /* darwin's block 2091520: the boot state (common/flash/bundlefmt.py) */
 #define BOOTOK_AFTER    60                      /* seconds of a run that make it a good start */
 #define ROOT            "/private/var"
@@ -103,7 +103,16 @@ static const char *const SKIP[] = {
 	"vm",                   /* the compressor's swap */
 	"log", "logs",          /* what the last boot said */
 	"db/diagnostics", "db/uuidtext",        /* logd's archive: tens of MB a boot, and remade */
-	"jb",                   /* the package prefix, grafted from the read-only image at every boot */
+	/* Rootless /var/jb (Procursus, Sileo, ElleKit, OpenSSH, TweakInject) is persisted across boots;
+	 * skip only volatile caches/runtime subdirs under jb/. */
+	"jb/tmp",
+	"jb/var/tmp",
+	"jb/var/run",
+	"jb/var/log",
+	"jb/var/cache/apt",
+	"jb/var/lib/apt/lists/partial",
+	"jb/var/lib/apt/sileolists/partial",
+	"jb/var/mobile/Library/Caches",
 	/* chronod's state (ChronoKit, the widgets' timelines): restored into a new boot under iOS 27 it had SpringBoard
 	 * stand at the boot logo, no frame drawn (found by halves with var_store_skip: everything else of the volume
 	 * restored, the boot came up); the widgets are made again instead */
@@ -149,6 +158,34 @@ static const char *const SKIP[] = {
 
 static char ls_kept[LS_KEPT_MAX][MAX_PATH];     /* the database's files restored by this load, whole paths */
 static unsigned ls_kept_count, ls_kept_lost;
+
+/*
+ * Build-stamped migration plists written into root26-darwin.apfs for the active OS build (e.g. 24B119 vs 24C101).
+ * Skipping them on var_store restore prevents an older /private/var from triggering a hanging DataMigrator run.
+ */
+static int
+is_migration_stamp(const char *relative)
+{
+	static const char *const files[] = {
+		"mobile/Library/Preferences/com.apple.migration.plist",
+		"mobile/Library/Preferences/com.apple.DataMigration.plist",
+		"mobile/Library/Preferences/ByHost/com.apple.migration..plist",
+		"mobile/Library/Preferences/ByHost/com.apple.migration.plist",
+		"root/Library/Preferences/com.apple.migration.plist",
+		"root/Library/Preferences/ByHost/com.apple.migration..plist",
+		"root/Library/Preferences/ByHost/com.apple.migration.plist",
+		"mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist",
+		"mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist",
+		NULL,
+	};
+
+	for (int i = 0; files[i] != NULL; i++) {
+		if (strcmp(relative, files[i]) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int
 is_launchservices_store(const char *relative)
@@ -269,7 +306,7 @@ struct entry {
 static int
 boot_arg_is(const char *name, const char *value)
 {
-	static char args[1024];
+	static char args[3072];
 	size_t len = sizeof(args) - 1, n = strlen(name), v = strlen(value);
 
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
@@ -347,7 +384,7 @@ load_skipped(const char *relative)
 	static int read_once;
 
 	if (!read_once) {
-		static char args[1024];
+		static char args[3072];
 		size_t len = sizeof(args) - 1;
 		const char *at;
 
@@ -497,12 +534,13 @@ static uint64_t stream_left;            /* bytes of the archive still to come (l
 static off_t stream_limit;              /* the end of the slot: nothing is read or written past it */
 static uint32_t stream_crc;
 static uint64_t entries;
+static int save_overflowed;             /* 1: last save aborted because archive exceeded slot size */
 
 /* the number of a NAME=N boot argument, or FALLBACK */
 static int
 boot_arg_number(const char *name, int fallback)
 {
-	static char args[1024];
+	static char args[3072];
 	size_t len = sizeof(args) - 1, n = strlen(name);
 
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
@@ -618,6 +656,7 @@ out_flush(int last)
 	}
 	if (at + (off_t)n > stream_limit) {
 		printf("var_store: the archive does not fit in its slot: nothing more is written\n");
+		save_overflowed = 1;
 		return 0;
 	}
 	/*
@@ -1053,6 +1092,12 @@ pack_one(const char *relative, const struct stat *st)
 		ssize_t n = readlink(path, target, sizeof(target));
 
 		if (n <= 0) {
+			return 1;
+		}
+		/* Skip unchanged read-only graft symlinks under jb/ (init recreates them every boot). */
+		if (strncmp(relative, "jb/", 3) == 0 &&
+		    ((n >= 4 && memcmp(target, "/jb/", 4) == 0) ||
+		     (n >= 20 && memcmp(target, "/private/preboot/jb/", 20) == 0))) {
 			return 1;
 		}
 		kind = ENT_SYMLINK;
@@ -1505,6 +1550,7 @@ save(void)
 	static uint8_t block[BLOCK];
 
 	memset(&old, 0, sizeof(old));
+	save_overflowed = 0;
 	slot = save_slot(&old, &best);
 	printf("var_store: saving into slot %d (slot %d holds generation %llu)\n", slot, best,
 	    best < 0 ? 0ULL : (unsigned long long)old.generation);
@@ -1707,6 +1753,12 @@ unpack_one(int make)
 	}
 	/* (nor downloaded assets an archive saved before this holds) */
 	if (make && strncmp(relative, ASSETS "/", sizeof(ASSETS)) == 0 && !assets_kept()) {
+		make = 0;
+		skipped_load++;
+	}
+	/* (nor build-stamped migration plists: keep the current image's copy so switching e.g. 24B119 <-> 24C101
+	 * does not trigger DataMigrator / com.apple.migrationpluginwrapper hanging at ~80% on the loading bar) */
+	if (make && e.kind == ENT_FILE && is_migration_stamp(relative)) {
 		make = 0;
 		skipped_load++;
 	}
@@ -2271,20 +2323,34 @@ watch(int seconds)
 			asked = 1;
 		}
 		gettimeofday(&tv, NULL);
-		if (asked || (seconds > 0 && (uint64_t)tv.tv_sec - last >= (uint64_t)seconds)) {
-			int ok = save_once();
-
-			if (!ok) {
-				printf("var_store: this save came to nothing; the store keeps what it had\n");
-			}
+		if ((uint64_t)tv.tv_sec < last) {
+			/* Guard against wall-clock adjustments jumping backward and wrapping unsigned delta. */
 			last = (uint64_t)tv.tv_sec;
-			if (asked) {
-				/* answered either way: the kernel is waiting on this to go back to the loader */
-				(void)sysctl_set_int("kern.hakios.var_save", VAR_SAVE_DONE);
-				return ok;
+		}
+		{
+			uint64_t interval = (uint64_t)seconds;
+
+			if (save_overflowed && interval > 0 && interval < 900) {
+				/* Avoid burning ~50 s CPU + flash reads every 180 s when /private/var exceeds slot size. */
+				interval = interval * 4 > 900 ? interval * 4 : 900;
+			}
+			if (asked || (seconds > 0 && (uint64_t)tv.tv_sec - last >= interval)) {
+				int ok = save_once();
+
+				if (!ok) {
+					printf("var_store: this save came to nothing; the store keeps what it had%s\n",
+					    save_overflowed ? " (backing off periodic saves to save CPU/heat until space is freed)" : "");
+				}
+				gettimeofday(&tv, NULL);
+				last = (uint64_t)tv.tv_sec;
+				if (asked) {
+					/* answered either way: the kernel is waiting on this to go back to the loader */
+					(void)sysctl_set_int("kern.hakios.var_save", VAR_SAVE_DONE);
+					return ok;
+				}
 			}
 		}
-		usleep(100000);
+		usleep(250000);
 	}
 }
 

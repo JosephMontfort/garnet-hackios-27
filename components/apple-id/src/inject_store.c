@@ -130,6 +130,7 @@
 #include <sys/socket.h>
 #include <errno.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -161,6 +162,35 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define STOREFRONT "143469-2,29"
 
 static uintptr_t slide;
+
+/*
+ * Hardcoded dyld shared-cache vaddrs in this file (AMSFairPlayGetDeviceType,
+ * AMSFairPlayGetHardwareInfo, AppStoreKit/JetEngine bootstrap offsets, and
+ * AMS local-account __DATA constants) were extracted from iOS 27.2 build 24B119.
+ * On other builds (e.g. iOS 27.3.1 / 24C101), those unslid addresses land inside
+ * unrelated frameworks (0x18c912aa4 hits DesignLibrary+0x218aa4 and freezes
+ * AppStore's UI main thread in an infinite spin loop on the Personalized Ads
+ * sheet). Gate every 24B119-only cache address behind an exact kern.osversion
+ * match so non-24B119 builds never patch or dereference wrong shared-cache code.
+ */
+static bool
+cache_is_24b119(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		char ver[64] = "";
+		size_t sz = sizeof(ver) - 1;
+
+		if (sysctlbyname("kern.osversion", ver, &sz, NULL, 0) == 0 &&
+		    strcmp(ver, "24B119") == 0) {
+			cached = 1;
+		} else {
+			cached = 0;
+		}
+	}
+	return cached == 1;
+}
 static bool watch_only;         /* accountsd: looked at, never changed (see the constructor) */
 static bool first_pass_pending; /* the constructor's first pass over the images is to come or under way */
 static bool g_absinthe_only;    /* amsaccountsd: install only the ISAMSBagShim absinthe-requests row */
@@ -5479,7 +5509,7 @@ hook_ams_log(void)
 	void *anchor = dlsym(RTLD_DEFAULT, "$s29AppleMediaServicesKitInternal0B7AccountVyACSo9ACAccountCKcfC");
 	const unsigned int *target;
 
-	if (done || on == NULL || *on == '0' || hook == NULL || slide == 0 || anchor == NULL) {
+	if (done || on == NULL || *on == '0' || hook == NULL || slide == 0 || anchor == NULL || !cache_is_24b119()) {
 		return;
 	}
 	target = (const unsigned int *)(0x1ab7b2244UL + slide);
@@ -5933,7 +5963,7 @@ force_resolve_prereqs(void)
 	void *resolve = (void *)(0x1a6e99624UL + slide);        /* Promise.resolve(_:) = the SUCCESS path */
 	void *p;
 
-	if (done || on == NULL || *on == '0' || slide == 0 || tracked_promise_n == 0) {
+	if (done || on == NULL || *on == '0' || slide == 0 || tracked_promise_n == 0 || !cache_is_24b119()) {
 		return;
 	}
 	done = true;
@@ -6057,7 +6087,7 @@ dump_prereq_types(void)
 	const char *on = knob("HAKIOS_TYPE_SPY");
 	unsigned long addrs[] = { 0x2763ecbf0UL, 0x2763ec610UL, 0x2763ec500UL };
 
-	if (done || on == NULL || *on == '0' || slide == 0 || swift_type_name_fn == NULL) {
+	if (done || on == NULL || *on == '0' || slide == 0 || swift_type_name_fn == NULL || !cache_is_24b119()) {
 		return;
 	}
 	done = true;
@@ -6215,7 +6245,7 @@ hook_bootstrap(void)
 	MSHookFunction_t hook = substrate_hook();
 	const char *me = who_i_am();
 
-	if (done || !want || hook == NULL || slide == 0) {
+	if (done || !want || hook == NULL || slide == 0 || !cache_is_24b119()) {
 		return;
 	}
 	if (me == NULL || strcmp(me, "AppStore") != 0) {
@@ -6280,8 +6310,9 @@ hook_fairplay(void)
 	 * and only when the shared cache is where this build's is, which is what the slide is measured from.
 	 */
 	void *target = dlsym(RTLD_DEFAULT, "AMSFairPlayGetDeviceType");
+	bool is_24b119 = cache_is_24b119();
 
-	if (target == NULL && slide != 0 && objc_getClass("AMSUserAgent") != Nil) {
+	if (target == NULL && is_24b119 && slide != 0 && objc_getClass("AMSUserAgent") != Nil) {
 		target = (void *)(0x18c912aa4UL + slide);
 	}
 
@@ -6291,18 +6322,18 @@ hook_fairplay(void)
 		return;
 	}
 	if ((off != NULL && *off != '0') || hook == NULL || target == NULL) {
-		/*
-		 * AppleMediaServices is not in the process when a library dyld inserted is initialized, so
-		 * this is tried again from image_added as each image arrives -- before that image's own
-		 * initializers run, which is early enough that nothing of AMS has called FairPlay yet.
-		 */
 		if (!said) {
 			said = true;
-			say("hakios: store: FairPlay's own function is NOT replaced yet (%s)\n",
-			    off != NULL && *off != '0' ? "asked not to" : hook == NULL ? "no substrate"
-			    : "AppleMediaServices is not loaded yet; will try again as images arrive");
+			if (!is_24b119 && target == NULL && (off == NULL || *off == '0') && hook != NULL) {
+				say("hakios: store: skipping 24B119 FairPlay cache-offset hooks on non-24B119 build "
+				    "(libhakios-fairplay + libhakios-mescal handle FairPlay/Mescal)\n");
+			} else {
+				say("hakios: store: FairPlay's own function is NOT replaced yet (%s)\n",
+				    off != NULL && *off != '0' ? "asked not to" : hook == NULL ? "no substrate"
+				    : "AppleMediaServices is not loaded yet; will try again as images arrive");
+			}
 		}
-		if (off != NULL && *off != '0') {
+		if ((off != NULL && *off != '0') || (!is_24b119 && target == NULL && hook != NULL)) {
 			done = true;
 		}
 		return;
@@ -6313,7 +6344,7 @@ hook_fairplay(void)
 	    target);
 	/* ... and the hardware-info fetch the Mescal session needs before signData (0x18ccd460c on 24B119):
 	 * without it signData->sapd is never reached and the storefront apiToken goes unsigned (amp-api = status 0). */
-	if (slide != 0) {
+	if (is_24b119 && slide != 0) {
 		void *hw = (void *)(0x18ccd460cUL + slide);
 
 		hook(hw, (void *)new_fp_get_hardware_info, (void **)&old_fp_get_hardware_info);
@@ -6548,7 +6579,7 @@ fabricated_account(id store)
 		    saved != NULL ? text_of(saved, text, sizeof(text)) : "nothing back");
 	}
 	say("hakios: store: INJECTED a local iTunes account (%p), which this phone has none of\n", (void *)made);
-	{
+	if (slide != 0 && cache_is_24b119()) {
 		/*
 		 * What AMS means by "local", read off the two constants -[ACAccount ams_isLocalAccount]
 		 * compares against (0x18c82ee18 on 24B119): an iTunes account that either has a boolean
@@ -6676,11 +6707,17 @@ new_type_with_identifier(id self, SEL cmd, id identifier)
 }
 
 static id (*old_local_itunes_account)(id, SEL);
+static __thread int in_local_account_of;
 
 static id
 new_local_itunes_account(id self, SEL cmd)
 {
+	if (in_local_account_of > 0) {
+		return old_local_itunes_account != NULL ? old_local_itunes_account(self, cmd) : NULL;
+	}
+	in_local_account_of++;
 	id account = old_local_itunes_account != NULL ? old_local_itunes_account(self, cmd) : NULL;
+	in_local_account_of--;
 	const char *fake;
 
 	if (account != NULL) {
@@ -6783,6 +6820,10 @@ put_storefront_on(id store, id account)
 static id
 local_account_of(id store, const char *who)
 {
+	if (in_local_account_of > 0) {
+		return NULL;
+	}
+	in_local_account_of++;
 	/* the original, not our own answer: this wants the account, whatever the door now hands out */
 	id account = old_local_itunes_account != NULL ? old_local_itunes_account(store,
 	    sel_registerName("ams_localiTunesAccount"))
@@ -6837,19 +6878,38 @@ local_account_of(id store, const char *who)
 		say("hakios: store(%s): %s answered at once (call %d), %s\n", who_i_am(), who, told,
 		    account != NULL ? text_of(account, text, sizeof(text)) : "nothing");
 	}
+	in_local_account_of--;
 	return account;
 }
 
 static id
 new_active_account(id self, SEL cmd)
 {
-	(void)cmd;
+	if (in_local_account_of > 0) {
+		return old_active_account != NULL ? old_active_account(self, cmd) : NULL;
+	}
+	/* Prefer a real signed-in iTunes account when one exists; only fall back to local account when signed out. */
+	in_local_account_of++;
+	id real_acct = old_active_account != NULL ? old_active_account(self, cmd) : NULL;
+	in_local_account_of--;
+	if (real_acct != NULL) {
+		return real_acct;
+	}
 	return local_account_of(self, "ams_activeiTunesAccount");
 }
 
 static id
 new_active_account_type(id self, SEL cmd, void *media_type)
 {
+	if (in_local_account_of > 0) {
+		return old_active_account_type != NULL ? old_active_account_type(self, cmd, media_type) : NULL;
+	}
+	in_local_account_of++;
+	id real_acct = old_active_account_type != NULL ? old_active_account_type(self, cmd, media_type) : NULL;
+	in_local_account_of--;
+	if (real_acct != NULL) {
+		return real_acct;
+	}
 	id account = local_account_of(self, "ams_activeiTunesAccountForMediaType:");
 	Class promise_class;
 	const char *bare;
@@ -8666,7 +8726,7 @@ install_offline_watch(void)
 	const char *me = who_i_am();
 	MSHookFunction_t hook;
 
-	if (done || on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0 || slide == 0) {
+	if (done || on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0 || slide == 0 || !cache_is_24b119()) {
 		return;
 	}
 	if (objc_getClass("JSFreshnessWatchdog") == Nil) {       /* wait until AppStoreKit is in */
@@ -8689,7 +8749,7 @@ install_bootstrap_watch(void)
 	const char *me = who_i_am();
 	MSHookFunction_t hook;
 
-	if (done || on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0 || slide == 0) {
+	if (done || on == NULL || *on == '0' || me == NULL || strcmp(me, "AppStore") != 0 || slide == 0 || !cache_is_24b119()) {
 		return;
 	}
 	if (objc_getClass("JSFreshnessWatchdog") == Nil) {

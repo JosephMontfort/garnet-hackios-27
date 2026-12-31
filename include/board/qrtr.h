@@ -46,4 +46,32 @@ struct hakios_qrtr_ops {
 /* The transport there is; NULL takes it away (handles made before keep the one they were made with). */
 void hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops);
 
+/*
+ * Cross-DSP QRTR bridge (AP node 1 forwarding between MPSS node 0 and ADSP node 5):
+ * Matches Linux net/qrtr/af_qrtr.c + net/qrtr/ns.c so MPSS and ADSP discover each other's
+ * QMI services (notably SERVREG_NOTIF 66:74 <-> 66:180 for avs/audio PDR) and exchange
+ * cross-node DATA / RESUME_TX datagrams through AP.
+ */
+#define HAKIOS_QRTR_NODE_MPSS   0u
+#define HAKIOS_QRTR_NODE_AP     1u
+#define HAKIOS_QRTR_NODE_ADSP   5u
+
+struct hakios_qrtr_bridge_pkt {
+	uint32_t type;
+	uint32_t from_node, from_port;
+	uint32_t confirm;
+	uint32_t to_node, to_port;
+	uint32_t size;
+};
+
+int hakios_adsp_qrtr_forward(const struct hakios_qrtr_bridge_pkt *hdr, const void *data);
+int hakios_mpss_qrtr_forward(const struct hakios_qrtr_bridge_pkt *hdr, const void *data);
+unsigned hakios_adsp_qrtr_replay_servers(uint32_t to_node);
+unsigned hakios_mpss_qrtr_replay_servers(uint32_t to_node);
+unsigned hakios_adsp_qrtr_lookup_servers(uint32_t to_node, uint32_t service, uint32_t instance);
+unsigned hakios_mpss_qrtr_lookup_servers(uint32_t to_node, uint32_t service, uint32_t instance);
+void hakios_adsp_qrtr_bridge_stats(const char *tag);
+void hakios_mpss_qrtr_bridge_stats(const char *tag);
+void hakios_adsp_smem_cross_dsp_telemetry(const char *tag);
+
 #endif /* _SYS_HAKIOS_QRTR_H_ */

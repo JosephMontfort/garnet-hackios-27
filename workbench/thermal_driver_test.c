@@ -131,6 +131,14 @@ uint32_t hakios_adreno_core_mhz(void) { return 550; }
 uint32_t hakios_adreno_core_mhz_brief(void) { return hakios_adreno_core_mhz(); }
 bool hakios_cpu_measure_mhz(uint32_t *a55, uint32_t *a78, uint32_t *l3) { (void)a55; (void)a78; (void)l3; return false; }
 bool hakios_gpu_temp_tenths(int32_t out[2]) { (void)out; return false; }
+static bool test_screen_idle;
+static unsigned test_screen_calls;
+static uint32_t test_gpu_set_mhz, test_gpu_calls, test_bl_power = 1;
+void hakios_cpufreq_screen_idle(bool idle) { test_screen_idle = idle; test_screen_calls++; }
+uint32_t hakios_cpufreq_group_mhz(uint32_t domain) { return test_screen_idle ? (domain == 0 ? 1113 : 691) : (domain == 0 ? 1958 : 2400); }
+bool hakios_adreno_set_core_mhz(uint32_t mhz) { test_gpu_set_mhz = mhz; test_gpu_calls++; return true; }
+uint32_t hakios_adreno_boot_mhz(void) { return 940; }
+uint32_t hakios_backlight_power_state(void) { return test_bl_power; }
 
 void
 hakios_tl(const char *format, ...)
@@ -769,6 +777,55 @@ quiesce_when_cool(void)
 	CHECK(writes == 0 && !logged("at the run's end"), "%u writes: %s", writes, log_text);
 }
 
+/* thermal=3 multi-stage hysteresis + separate GPU stage + screen-off idle/on boost */
+static void
+multistage_and_screen_idle(void)
+{
+	test_bl_power = 1;
+	test_screen_idle = false;
+	test_screen_calls = 0;
+	test_gpu_set_mhz = 0;
+	test_gpu_calls = 0;
+	phone(550);
+	/* Keep GPU cool (s=11,12 on tsens1) while heating CPU (tsens0 s=1..4) */
+	temperature(0, 1, 550);
+	temperature(1, 11, 500);
+	temperature(1, 12, 500);
+	boot_args = "thermal=3 th_period_ms=100 th_dwell=2";
+	hakios_thermal_init();
+	usleep(220000);
+	CHECK(get("stage") == 0 && get("gstage") == 0, "cool -> stage 0/0 (got %u/%u)", get("stage"), get("gstage"));
+
+	/* Heat CPU to 80 C -> stage steps 0->1->2 (dwell holds cool down) */
+	temperature(0, 1, 810);
+	usleep(350000);
+	CHECK(get("stage") >= 2, "hot CPU -> stage >=2 (got %u)", get("stage"));
+	CHECK(logged("stage UP"), "missing UP log: %s", log_text);
+
+	/* Screen OFF -> immediate idle drop (CPU idle + GPU 295 MHz) */
+	hakios_thermal_screen_state(0);
+	CHECK(test_screen_idle && test_gpu_set_mhz == 295u, "screen OFF -> idle + GPU 295 (got idle=%d gpu=%u)",
+	    test_screen_idle, test_gpu_set_mhz);
+	CHECK(logged("screen: OFF -> idle"), "missing screen OFF log: %s", log_text);
+
+	/* Screen ON -> immediate boost restore (capped to coupled thermal gstage, never 940 MHz while CPU is hot) */
+	hakios_thermal_screen_state(1);
+	CHECK(!test_screen_idle && test_gpu_set_mhz == th_stage_gpu_mhz(get("gstage"), 940u) && test_gpu_set_mhz < 940u,
+	    "screen ON -> boost + coupled GPU cap (got idle=%d gpu=%u gstage=%u)",
+	    test_screen_idle, test_gpu_set_mhz, get("gstage"));
+	CHECK(logged("screen: ON -> boost"), "missing screen ON log: %s", log_text);
+
+	/* Cool CPU/DDR/GPU below Stage 1 clear (58/54/52 C) -> returns to stage 0/0 */
+	for (unsigned c = 0; c < 2; c++) {
+		for (unsigned s = 0; s < 16; s++) {
+			temperature(c, s, 500);
+		}
+	}
+	WAIT_FOR(get("stage") == 0 && get("gstage") == 0, 1500);
+	CHECK(get("stage") == 0 && get("gstage") == 0, "cool -> cleared to 0/0 (got %u/%u)", get("stage"), get("gstage"));
+	CHECK(logged("CLEAR") || logged("DOWN"), "missing CLEAR/DOWN log: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -782,6 +839,7 @@ main(int argc, char **argv)
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "multistage_and_screen_idle", multistage_and_screen_idle },
 	};
 
 	if (argc < 2) {
