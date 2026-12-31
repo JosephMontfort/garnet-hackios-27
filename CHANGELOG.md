@@ -28,6 +28,9 @@ All notable releases for **HackiOS Garnet (`garnet`, SM7435-AB)**.
 - Enforced safe per-tile `CP_WAIT_FOR_IDLE` and added `preBlits` hoisting for mid-GMEM-pass UBWC `freshen()` plus glitch telemetry counters.
 - Added Adreno 710 DVFS tuning, Stage 1–4 thermal caps (`thermal=3`), 4-slot WC zero-copy scanout, and 60 / 90 / 120 Hz display switching.
 
+### Touch / Input
+- Added opt-in **Goodix GT9916S (CSOT)** touchscreen support via `touch_goodix=1` boot-arg with Berlin-D SPI protocol, v1/v2 IC info parsing, subtype-aware PMIC GPIO VDDIO verification, and host tests ([#2](https://github.com/JosephMontfort/garnet-hackios-27/pull/2) by [@sthomsonpl](https://github.com/sthomsonpl); FocalTech `FT3683G` remains default).
+
 ### UI / Biometrics
 - Added opt-in Dynamic Island spring morph (`island=2556` default), software PBKDF2-HMAC-SHA512 passcode (`nopin=1` escape hatch), and front-camera Face ID unlock with squircle HUD.
 
